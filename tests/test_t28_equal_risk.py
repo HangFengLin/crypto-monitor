@@ -152,7 +152,11 @@ class T28EqualRiskTests(unittest.TestCase):
             original = module.build_weekly_targets(data, effective, "T28_long_cash")
             write(old / "targets_before_pnl.json", {"T28_long_cash": original})
             document = module.read(module.PROTOCOL)
-            document["source_bindings"] = {}
+            # Only the market data are synthetic: use the archived cost file
+            # from this checkout and keep its original digest in the fixture.
+            costs_digest = document["source_bindings"][document["costs_path"]]
+            document["costs_path"] = str(module.ROOT / "research_projects/cost_review_20261025/costs.json")
+            document["source_bindings"] = {document["costs_path"]: costs_digest}
             document["datasets"] = [dict(id=name, start=effective["scoring"]["start_inclusive_utc"], end=effective["scoring"]["end_exclusive_utc"],
                 input_manifest=str(source_path), prepared_directory=str(old),
                 cost_mapping={cost["id"]: cost["id"] for cost in document["cost_scenarios"]}, scope="SYNTHETIC") for name in ("main", "cross")]

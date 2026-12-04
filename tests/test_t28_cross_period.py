@@ -21,6 +21,24 @@ class T28CrossPeriodTests(unittest.TestCase):
 
     def fixture(self, module, root):
         protocol = json.loads(module.PROTOCOL.read_bytes())
+        # Only the temporary test protocol is relocated. The costs file was
+        # recorded at <checkout>/research_projects/cost_review_20261025/costs.json.
+        archived_root = Path(protocol["costs_path"]).parents[2]
+
+        def local_path(recorded):
+            relative = Path(recorded).relative_to(archived_root)
+            target = (module.ROOT / relative).resolve(strict=True)
+            self.assertTrue(target.is_relative_to(module.ROOT))
+            return str(target)
+
+        original = protocol["original_source_sha256"]
+        protocol["original_source_sha256"] = {local_path(name): digest for name, digest in original.items()}
+        self.assertEqual(len(protocol["original_source_sha256"]), len(original))
+        for key in ("original_protocol_path", "costs_path"):
+            protocol[key] = local_path(protocol[key])
+            self.assertIn(protocol[key], protocol["original_source_sha256"])
+        protocol_path = root / "cross_period_protocol.json"
+        protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
         start, end, warmup = (module.utc_ms(protocol[key]) for key in ("start", "end", "warmup_start"))
         manifest = dict(schema_version=1, exposure_label=module.EXPOSURE, data_authority="TEST", symbols={})
         for symbol in protocol["symbols"]:
@@ -38,15 +56,15 @@ class T28CrossPeriodTests(unittest.TestCase):
                 manifest["symbols"][symbol][key] = dict(path=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         source = root / "inputs.json"
         source.write_text(json.dumps(manifest))
-        return source, start, end
+        return source, protocol_path, start, end
 
     def test_prepare_has_no_pnl_and_execute_preserves_six_accounts_and_exposure_label(self):
         module = self.module()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source, start, end = self.fixture(module, root)
+            source, protocol_path, start, end = self.fixture(module, root)
             with patch.object(module, "replay_target_weights", side_effect=AssertionError("PnL during prepare")):
-                frozen = module.prepare(source, module.PROTOCOL, root / "prepared")
+                frozen = module.prepare(source, protocol_path, root / "prepared")
             self.assertEqual(frozen["status"], "TARGETS_AND_SOURCES_FROZEN_NO_PNL")
             self.assertFalse(list((root / "prepared").glob("accounts/*")))
             targets = json.loads((root / "prepared/targets_before_pnl.json").read_bytes())
@@ -71,8 +89,8 @@ class T28CrossPeriodTests(unittest.TestCase):
         module = self.module()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source, _start, _end = self.fixture(module, root)
-            module.prepare(source, module.PROTOCOL, root / "prepared")
+            source, protocol_path, _start, _end = self.fixture(module, root)
+            module.prepare(source, protocol_path, root / "prepared")
             path = root / "prepared/targets_before_pnl.json"
             path.write_bytes(path.read_bytes() + b"\n")
             with patch.object(module, "replay_target_weights", side_effect=AssertionError("must reject first")):
