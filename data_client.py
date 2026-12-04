@@ -18,6 +18,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from config import load_env_file
+from monitor_support.values import parse_float
 
 try:
     import aiohttp
@@ -71,15 +72,6 @@ INTERVAL_SECONDS = {
     "4h": 14400,
     "1d": 86400,
 }
-
-
-def parse_float(value: Any) -> float | None:
-    if value in ("", None):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _request_deadline(timeout: float, max_elapsed: float) -> float:

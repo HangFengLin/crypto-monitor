@@ -41,6 +41,23 @@ from data_client import (
 from indicators import atr, calculate_indicators, macd, rolling_average
 from jindan_web import register_jindan_routes
 from monitor_faults import FaultTracker
+from monitor_support.alert_text import format_alert_text as render_alert_text
+from monitor_support.alert_text import (
+    format_decimal,
+    format_market_summary_line,
+    format_signed_percent,
+)
+from monitor_support.alert_text import format_epoch_ms as format_epoch_ms
+from monitor_support.alert_text import format_percent as format_percent
+from monitor_support.alert_text import format_signed_decimal as format_signed_decimal
+from monitor_support.diagnostics import env_file_has_key as file_has_key
+from monitor_support.diagnostics import monitor_fingerprint
+from monitor_support.legacy_ledger import calculate_okx_demo_stats as calculate_okx_demo_stats
+from monitor_support.legacy_ledger import normalize_okx_demo_position as normalize_okx_demo_position
+from monitor_support.legacy_ledger import okx_demo_notional_usdt as okx_demo_notional_usdt
+from monitor_support.legacy_ledger import okx_demo_outcome as okx_demo_outcome
+from monitor_support.legacy_ledger import read_okx_demo_ledger
+from monitor_support.values import parse_float
 from observation_support import advance_support
 from paper_universe import PaperUniverse
 from position_manager import (
@@ -56,7 +73,6 @@ from product_settings import ENGINE_VERSION, SettingsConflict, SettingsStore, ex
 from research_archive import ResearchArchive
 from research_jobs import BoundedResearchJobs, ResearchBusy
 from runtime_utils import append_jsonl, post_discord
-from runtime_utils import code_fingerprint as build_code_fingerprint
 from signal_engine_state import PersistentSignalEngine
 from strategy import (
     DEFAULT_CONFIG,
@@ -340,38 +356,11 @@ def discord_webhook_url() -> str:
 
 
 def env_file_has_key(key: str) -> bool:
-    if not ENV_FILE.exists():
-        return False
-    try:
-        for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            env_key = line.split("=", 1)[0].strip()
-            if env_key.startswith("export "):
-                env_key = env_key.removeprefix("export ").strip()
-            if env_key == key:
-                return True
-    except OSError:
-        return False
-    return False
+    return file_has_key(ENV_FILE, key)
 
 
 def code_fingerprint() -> str:
-    return build_code_fingerprint(
-        ROOT,
-        (
-            "app.py",
-            "config.py",
-            "docker-compose.yml",
-            "binance_strategy_bot.py",
-            "position_manager.py",
-            "runtime_utils.py",
-            "monitor_faults.py",
-            "paper_universe.py",
-            "strategy_universe.py",
-        ),
-    )
+    return monitor_fingerprint(ROOT)
 
 
 def list_report_files() -> list[dict[str, Any]]:
@@ -777,102 +766,8 @@ def okx_demo_ledger_candidates() -> list[Path]:
     return candidates
 
 
-def okx_demo_outcome(position: dict[str, Any]) -> str:
-    if position.get("status") == "open":
-        return "open"
-    return_pct = parse_float(position.get("return_pct"))
-    if return_pct is None:
-        return "unknown"
-    if return_pct > 0:
-        return "win"
-    if return_pct < 0:
-        return "loss"
-    return "breakeven"
-
-
-def okx_demo_notional_usdt(position: dict[str, Any]) -> float | None:
-    sizing = position.get("position_sizing")
-    if isinstance(sizing, dict):
-        notional = parse_float(sizing.get("notional_usdt"))
-        if notional is not None:
-            return notional
-    entry_price = parse_float(position.get("entry_price"))
-    size = parse_float(position.get("size"))
-    if entry_price is None or size is None:
-        return None
-    ct_val = parse_float(sizing.get("ctVal")) if isinstance(sizing, dict) else None
-    multiplier = ct_val if ct_val is not None else 1.0
-    return abs(entry_price * size * multiplier)
-
-
-def normalize_okx_demo_position(position: dict[str, Any]) -> dict[str, Any]:
-    trade = dict(position)
-    trade["mode"] = "okx_demo"
-    trade["outcome"] = okx_demo_outcome(position)
-    notional_usdt = okx_demo_notional_usdt(position)
-    return_pct = parse_float(position.get("return_pct"))
-    trade["notional_usdt"] = notional_usdt
-    trade["pnl_usdt"] = notional_usdt * return_pct if notional_usdt is not None and return_pct is not None else None
-    trade["pnl_usdt_estimated"] = trade["pnl_usdt"] is not None
-    return trade
-
-
-def calculate_okx_demo_stats(trades: list[dict[str, Any]]) -> dict[str, Any]:
-    closed = [trade for trade in trades if trade.get("status") == "closed"]
-    open_trades = [trade for trade in trades if trade.get("status") == "open"]
-    returns = [parse_float(trade.get("return_pct")) or 0.0 for trade in closed]
-    pnls = [parse_float(trade.get("pnl_usdt")) or 0.0 for trade in closed]
-    wins = [trade for trade in closed if trade.get("outcome") == "win"]
-    losses = [trade for trade in closed if trade.get("outcome") == "loss"]
-    breakevens = [trade for trade in closed if trade.get("outcome") == "breakeven"]
-    return {
-        "total_trades": len(trades),
-        "open_trades": len(open_trades),
-        "closed_trades": len(closed),
-        "wins": len(wins),
-        "losses": len(losses),
-        "breakevens": len(breakevens),
-        "win_rate": len(wins) / len(closed) if closed else 0.0,
-        "expectancy": sum(returns) / len(returns) if returns else 0.0,
-        "total_return": sum(returns),
-        "realized_pnl_usdt": sum(pnls),
-    }
-
-
 def load_okx_demo_ledger() -> dict[str, Any]:
-    source = next((path for path in okx_demo_ledger_candidates() if path.exists()), OKX_DEMO_LEDGER_FILE)
-    if not source.exists():
-        return {
-            "mode": "okx_demo",
-            "source_exists": False,
-            "source_updated_at": None,
-            "trades": [],
-            "stats": calculate_okx_demo_stats([]),
-            "retention_note": "未找到 OKX Demo 历史账本；不会创建或清理数据",
-        }
-    try:
-        data = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {
-            "mode": "okx_demo",
-            "source_exists": True,
-            "source_updated_at": source.stat().st_mtime if source.exists() else None,
-            "trades": [],
-            "stats": calculate_okx_demo_stats([]),
-            "error": "OKX Demo 历史账本读取失败",
-            "retention_note": "保留原始账本；请先修复 JSON 文件后再展示",
-        }
-    positions = data.get("positions", []) if isinstance(data, dict) else []
-    trades = [normalize_okx_demo_position(position) for position in positions if isinstance(position, dict)]
-    trades.sort(key=lambda trade: parse_float(trade.get("closed_at")) or parse_float(trade.get("opened_at")) or 0.0, reverse=True)
-    return {
-        "mode": "okx_demo",
-        "source_exists": True,
-        "source_updated_at": source.stat().st_mtime,
-        "trades": trades,
-        "stats": calculate_okx_demo_stats(trades),
-        "retention_note": "展示保留的 OKX Demo 历史开平仓记录；USDT 盈亏按记录名义本金估算，不代表账户净值",
-    }
+    return read_okx_demo_ledger(okx_demo_ledger_candidates())
 
 
 def retain_strategy_trades(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1163,15 +1058,6 @@ def invalid_watchlist_symbols(watchlist: list[dict[str, Any]]) -> list[str]:
 def normalize_interval(value: Any) -> str:
     interval = str(value or DEFAULT_SIGNAL_INTERVAL).strip()
     return interval if interval in {"1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"} else DEFAULT_SIGNAL_INTERVAL
-
-
-def parse_float(value: Any) -> float | None:
-    if value in ("", None):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def parse_int(value: Any, default: int) -> int:
@@ -2940,63 +2826,6 @@ async def _load_funding_summary(symbol: str) -> tuple[str, dict[str, Any]]:
     return symbol, await async_fetch_funding_rate(symbol)
 
 
-def format_market_summary_line(symbol: str, ticker: dict[str, Any], funding: dict[str, Any]) -> str:
-    price = ticker.get("lastPrice")
-    price_change = ticker.get("priceChange")
-    price_change_percent = ticker.get("priceChangePercent")
-    funding_rate = funding.get("lastFundingRate")
-    next_funding_time = funding.get("nextFundingTime")
-
-    price_text = format_decimal(price)
-    change_text = format_signed_decimal(price_change)
-    percent_text = format_signed_percent(price_change_percent)
-    funding_text = format_percent(funding_rate)
-    next_funding_text = format_epoch_ms(next_funding_time)
-
-    return (
-        f"- {symbol}: 最新价 {price_text}，24h {change_text} ({percent_text})，"
-        f"资金费率 {funding_text}，下次资金费 {next_funding_text}"
-    )
-
-
-def format_decimal(value: Any, digits: int = 8) -> str:
-    number = parse_float(value)
-    if number is None:
-        return "--"
-    return f"{number:,.{digits}f}".rstrip("0").rstrip(".")
-
-
-def format_signed_decimal(value: Any, digits: int = 8) -> str:
-    number = parse_float(value)
-    if number is None:
-        return "--"
-    sign = "+" if number > 0 else ""
-    return f"{sign}{format_decimal(number, digits)}"
-
-
-def format_percent(value: Any, digits: int = 4) -> str:
-    number = parse_float(value)
-    if number is None:
-        return "--"
-    return f"{number * 100:.{digits}f}%"
-
-
-def format_signed_percent(value: Any, digits: int = 2) -> str:
-    number = parse_float(value)
-    if number is None:
-        return "--"
-    sign = "+" if number > 0 else ""
-    return f"{sign}{number:.{digits}f}%"
-
-
-def format_epoch_ms(value: Any) -> str:
-    try:
-        timestamp = int(value) / 1000
-    except (TypeError, ValueError):
-        return "--"
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
-
-
 def send_alert_notifications(alert: dict[str, Any]) -> None:
     send_discord_alert(alert)
 
@@ -3010,77 +2839,7 @@ async def send_alert_notifications_async(alert: dict[str, Any]) -> None:
 
 
 def format_alert_text(alert: dict[str, Any]) -> tuple[str, str]:
-    if alert.get("type") == "observation_summary":
-        return alert["title"], alert["body"]
-    if alert.get("type") == "site_monitor":
-        check = alert.get("check") or "site monitor"
-        status = alert.get("status")
-        if status == "recovered":
-            title = f"站点监控恢复：{check}"
-            body = f"{check} 已恢复正常。"
-            if alert.get("url"):
-                body += f"\n目标：{alert['url']}"
-            return title, body
-
-        title = f"站点监控告警：{check}"
-        body_lines = [f"{check} 连续失败 {alert.get('consecutive_failures', '--')} 次。"]
-        if alert.get("url"):
-            body_lines.append(f"目标：{alert['url']}")
-        if alert.get("status_code") is not None:
-            body_lines.append(f"HTTP 状态：{alert['status_code']}")
-        if alert.get("error"):
-            body_lines.append(f"错误：{alert['error']}")
-        body_lines.append("该提醒来自自用站点监控探针。")
-        return title, "\n".join(body_lines)
-
-    if alert.get("type") == "support":
-        title = f"{alert['symbol']} {alert.get('interval', '')} 支撑提醒"
-        action = {"broken": "报价跌破原支撑区", "retest": "再次接近支撑", "level_changed": "接近新支撑"}.get(
-            alert.get("support_transition"), "接近支撑"
-        )
-        body = (
-            f"{alert['symbol']} {alert.get('interval', '')} {action} {format_decimal(alert.get('support'))}，"
-            f"当前价 {format_decimal(alert.get('price'))}，"
-            f"距离 {format_signed_percent(alert.get('distance_pct'))}，"
-            f"容差 {format_decimal(alert.get('tolerance_pct'), 2)}%。\n\n"
-            "该提醒来自本地币种监控面板。"
-        )
-        return title, body
-
-    if alert.get("type") == "indicator":
-        title = f"{alert['symbol']} {alert.get('interval', '')} 指标提醒"
-        body = (
-            f"{alert['symbol']} {alert.get('interval', '')} 触发{alert.get('indicator_label', alert.get('indicator_name', '指标'))}，"
-            f"参考价 {alert['price']:.8g}。\n\n"
-            "该提醒来自本地币种监控面板。"
-        )
-        return title, body
-
-    is_chanlun = alert.get("type") == "chanlun"
-    title = f"{alert['symbol']} 缠论信号提醒" if is_chanlun else f"{alert['symbol']} 价格提醒"
-
-    if is_chanlun:
-        strength = alert.get("strength")
-        strength_text = f"，强度 {strength:.2f}" if isinstance(strength, (int, float)) else ""
-        stop_loss = alert.get("stop_loss")
-        stop_text = f"，参考止损 {stop_loss:.8g}" if isinstance(stop_loss, (int, float)) else ""
-        filter_text = f"\n过滤条件：{alert['filter']}" if alert.get("filter") else ""
-        td_text = f"\nTD9：{alert['td_summary']}" if alert.get("td_summary") else ""
-        body = (
-            f"{alert['symbol']} {alert.get('interval', DEFAULT_SIGNAL_INTERVAL)} 出现{alert['signal_name']}，"
-            f"参考价 {alert['price']:.8g}{strength_text}{stop_text}。"
-            f"{filter_text}{td_text}\n\n"
-            "该提醒来自本地缠论币种监控面板。"
-        )
-        return title, body
-
-    direction_text = "高于" if alert.get("direction") == "above" else "低于"
-    body = (
-        f"{alert['symbol']} 当前价格 {alert['price']:.8g} 已{direction_text} "
-        f"阈值 {alert['threshold']:.8g}。\n\n"
-        "该提醒来自本地币种监控面板。"
-    )
-    return title, body
+    return render_alert_text(alert, default_interval=DEFAULT_SIGNAL_INTERVAL)
 
 
 def send_email_alert(alert: dict[str, Any]) -> None:

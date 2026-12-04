@@ -12,7 +12,11 @@ without changing signal rules, code, activation or the original web service.
 
 Build both delta images using a locally tagged, verified running-image ID.
 The web build context must be the preserved live-source overlay, never an
-unreviewed local development checkout. The collector build context includes
+unreviewed local development checkout. When staging a future overlay that
+includes the modularized app.py, also stage its matching monitor_support/
+package, data_client.py, and discord_diagnose.py as listed in Dockerfile.web.
+Review these paths against the live base before building. The old acceptance
+receipt does not cover a newly built image. The collector build context includes
 only jindan_live/ and the unchanged prospective-plan.json.
 
 Collector service:

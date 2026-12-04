@@ -10,6 +10,16 @@
 
 打开 http://localhost:3000。完整安装、设置生效与本地数据说明见 [本地研究使用说明](docs/LOCAL_RESEARCH.md)。旧的交易所 Demo 与独立纸面机器人不参与当前启动流程；历史研究代码和账本保留。
 
+## 改代码时从哪里入手？
+
+| 要改什么 | 看哪里 |
+| --- | --- |
+| 网站路由、监控任务的启动与停止 | [`app.py`](app.py)；前端在 [`sites/lianqi/`](sites/lianqi/) |
+| 提醒文字、历史 OKX Demo 账本如何展示 | [`monitor_support/alert_text.py`](monitor_support/alert_text.py)、[`monitor_support/legacy_ledger.py`](monitor_support/legacy_ledger.py)；这里不发送消息，也不下单 |
+| 信号如何产生、持仓何时退出 | [`strategy.py`](strategy.py)、[`position_manager.py`](position_manager.py) |
+| 回测结果如何画图、排版成 HTML | [`research_reports/`](research_reports/)；计算和命令行入口仍在 [`analyze_child_signal_backtest.py`](analyze_child_signal_backtest.py) 与 [`analyze_trade_regime.py`](analyze_trade_regime.py) |
+| 对照本地与服务器的代码指纹 | [`monitor_support/diagnostics.py`](monitor_support/diagnostics.py)；命令行用 `python3 discord_diagnose.py --no-send`，线上读 `/api/health` |
+
 ## 信号跟踪规则
 
 - 模拟开仓默认使用币安 USDT 永续中按市值排序的前 100 个币种，独立于网页自选列表，按 15m 周期扫描。

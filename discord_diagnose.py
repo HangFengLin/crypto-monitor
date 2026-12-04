@@ -15,23 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from config import ENV_FILE, load_env_file
-from runtime_utils import code_fingerprint as build_code_fingerprint
+from monitor_support.diagnostics import env_file_has_key as file_has_key
+from monitor_support.diagnostics import monitor_fingerprint
 
 ROOT = Path(__file__).resolve().parent
 
 
 def code_fingerprint() -> str:
-    return build_code_fingerprint(
-        ROOT,
-        (
-            "app.py",
-            "config.py",
-            "docker-compose.yml",
-            "binance_strategy_bot.py",
-            "position_manager.py",
-            "runtime_utils.py",
-        ),
-    )
+    return monitor_fingerprint(ROOT)
 
 
 def masked(value: str) -> str:
@@ -41,21 +32,7 @@ def masked(value: str) -> str:
 
 
 def env_file_has_key(key: str) -> bool:
-    if not ENV_FILE.exists():
-        return False
-    try:
-        for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            env_key = line.split("=", 1)[0].strip()
-            if env_key.startswith("export "):
-                env_key = env_key.removeprefix("export ").strip()
-            if env_key == key:
-                return True
-    except OSError:
-        return False
-    return False
+    return file_has_key(ENV_FILE, key)
 
 
 def post_discord(webhook_url: str, content: str) -> dict[str, Any]:
