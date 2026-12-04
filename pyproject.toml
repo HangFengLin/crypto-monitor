@@ -20,6 +20,14 @@ ignore = ["E501", "B905", "UP017", "UP038"]
 "jindan_live/detector.py" = ["E701", "E702", "E721", "I001", "F401", "B904", "UP041"]
 "jindan_live/storage.py" = ["E701", "E702", "E721", "I001", "F401", "B904", "UP041"]
 
+# Preserve original CHAN3 archive bytes (including the historical freeze helper).
+# Only the observed style/import codes are exempt, not new files or correctness checks.
+"research_projects/chan3_v1/chan3.py" = ["I001", "UP035", "E741"]
+"research_projects/chan3_v1/freeze.py" = ["I001"]
+"research_projects/chan3_v1/prepare_data.py" = ["I001", "F401", "E741"]
+"research_projects/chan3_v1/run_study.py" = ["I001", "F401"]
+"research_projects/chan3_v1/test_chan3.py" = ["I001", "F401"]
+
 [tool.mypy]
 python_version = "3.11"
 ignore_missing_imports = true
