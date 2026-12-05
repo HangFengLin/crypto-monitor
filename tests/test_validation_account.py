@@ -424,6 +424,8 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             ):
                 report = validation.run_validation(args)
 
+            self.assertTrue(report.parent.name.startswith("research_smoke_"))
+            self.assertFalse((report.parent / "candidate_strategy.yaml").exists())
             scoring = pd.read_csv(report.parent / "scoring_coverage.csv")
             self.assertEqual(list(scoring.columns), validation.SCORING_COVERAGE_COLUMNS)
             self.assertEqual(len(scoring), len(data))
@@ -440,6 +442,8 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             self.assertEqual(int(rows.loc["LATE", "scoring_bars"]), int(rows.loc["LATE", "scoring_expected_bars"]))
 
             manifest = json.loads((report.parent / "manifest.json").read_text())
+            self.assertTrue(manifest["l0_smoke"])
+            self.assertEqual(manifest["output_kind"], "research_smoke")
             self.assertEqual(manifest["coverage_semantics"], "per_symbol_listing_first_bar")
             self.assertIn(DESIGN_SHA256, manifest["coverage_semantics_authority"])
             self.assertIn("e319", manifest["coverage_semantics_authority"])

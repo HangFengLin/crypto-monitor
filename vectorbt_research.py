@@ -146,9 +146,12 @@ def write_research_artifacts(
     manifest: dict[str, Any],
 ) -> Path:
     path = Path(output_dir)
+    if path.name.startswith("strategy_validation_"):
+        raise ValueError("vectorbt research artifacts must not use a promotion directory")
     path.mkdir(parents=True, exist_ok=False)
     payload = dict(manifest)
     payload["status"] = "RESEARCH_ONLY"
+    payload["authority"] = "RESEARCH_ONLY"
     (path / "manifest.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str) + "\n",
         encoding="utf-8",
