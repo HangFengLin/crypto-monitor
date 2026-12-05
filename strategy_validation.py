@@ -12,6 +12,7 @@ import math
 import os
 import platform
 import sys
+import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,12 @@ from validation_account import (
     load_funding,
     run_account_window,
 )
+from validation_preflight import (
+    atomic_write_csv,
+    count_not_yet_listed,
+    run_coverage_preflight,
+    write_run_progress,
+)
 
 BINANCE_FUTURES_EXCHANGE_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_FUTURES_TICKERS = "https://fapi.binance.com/fapi/v1/ticker/24hr"
@@ -67,6 +74,7 @@ SCORING_COVERAGE_COLUMNS = [
     "scoring_bars",
     "scoring_missing_bars",
     "coverage_semantics",
+    "skip_reason",
 ]
 COVERAGE_SEMANTICS_AUTHORITY = (
     "owner planner item20 e319; design sha256 "
@@ -635,16 +643,29 @@ def trade_records(trades: Iterable[SignalTrade], **extra: Any) -> list[dict[str,
     return rows
 
 
+def _normalize_scoring_row(row: dict[str, Any], fold: str) -> dict[str, Any]:
+    item = {**row, "fold": fold}
+    item.setdefault("skip_reason", "")
+    if item.get("skip_reason") is None:
+        item["skip_reason"] = ""
+    return item
+
+
 def evaluate_validation_candidates(
     datasets: dict[str, list[dict[str, Any]]],
     candidates: list[dict[str, Any]],
     windows: list[dict[str, pd.Timestamp]],
     args: argparse.Namespace,
+    *,
+    output_dir: Path | None = None,
+    progress_started_at: float | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[dict[str, Any]]], dict[str, pd.DataFrame], list[dict[str, Any]]]:
     metric_rows: list[dict[str, Any]] = []
     trades_by_candidate: dict[str, list[dict[str, Any]]] = {candidate["name"]: [] for candidate in candidates}
     symbols_by_candidate: dict[str, list[pd.DataFrame]] = {candidate["name"]: [] for candidate in candidates}
     scoring_by_fold: dict[tuple[str, str, str], dict[str, Any]] = {}
+    completed_folds: list[str] = []
+    started_at = progress_started_at if progress_started_at is not None else time.time()
     worker_count = max(1, int(getattr(args, "evaluation_workers", 1)))
     executor_context: Any = (
         concurrent.futures.ProcessPoolExecutor(max_workers=worker_count)
@@ -653,7 +674,7 @@ def evaluate_validation_candidates(
     )
     try:
         for window in windows:
-            for candidate in candidates:
+            for candidate_index, candidate in enumerate(candidates):
                 config = config_with_overrides(candidate["overrides"])
                 collected: list[dict[str, Any]] = []
                 trades, symbol_metrics, metrics = run_window(
@@ -667,28 +688,47 @@ def evaluate_validation_candidates(
                 )
                 for row in collected:
                     key = (str(row["exchange"]), str(row["symbol"]), str(window["fold"]))
-                    item = {**row, "fold": window["fold"]}
+                    item = _normalize_scoring_row(row, str(window["fold"]))
                     frozen = scoring_by_fold.get(key)
                     if frozen is not None and frozen != item:
                         raise ValueError(f"inconsistent per-symbol scoring coverage across candidates: {key}")
                     scoring_by_fold[key] = item
-                metric_rows.append(
-                    {
-                        "candidate": candidate["name"],
-                        "family": candidate["family"],
-                        "fold": window["fold"],
-                        "phase": "validation",
-                        "train_start": window["train_start"],
-                        "train_end": window["train_end"],
-                        "validation_start": window["validation_start"],
-                        "validation_end": window["validation_end"],
-                        **metrics,
-                    }
-                )
+                metric_row = {
+                    "candidate": candidate["name"],
+                    "family": candidate["family"],
+                    "fold": window["fold"],
+                    "phase": "validation",
+                    "train_start": window["train_start"],
+                    "train_end": window["train_end"],
+                    "validation_start": window["validation_start"],
+                    "validation_end": window["validation_end"],
+                    **metrics,
+                }
+                # Incremental artifacts must never carry promotion booleans.
+                for banned in ("passed", "promote", "validation_gate", "promotion_authority"):
+                    metric_row.pop(banned, None)
+                metric_rows.append(metric_row)
                 trades_by_candidate[candidate["name"]].extend(trade_records(trades, candidate=candidate["name"], fold=window["fold"], phase="validation"))
                 if not symbol_metrics.empty:
                     symbol_metrics = symbol_metrics.assign(candidate=candidate["name"], fold=window["fold"])
                     symbols_by_candidate[candidate["name"]].append(symbol_metrics)
+                if candidate_index == len(candidates) - 1:
+                    completed_folds.append(str(window["fold"]))
+                if output_dir is not None:
+                    scoring_rows = list(scoring_by_fold.values())
+                    atomic_write_csv(output_dir / "fold_metrics.csv", pd.DataFrame(metric_rows))
+                    atomic_write_csv(
+                        output_dir / "scoring_coverage.csv",
+                        pd.DataFrame(scoring_rows, columns=SCORING_COVERAGE_COLUMNS),
+                    )
+                    write_run_progress(
+                        output_dir,
+                        phase="evaluating",
+                        current_fold=str(window["fold"]),
+                        completed_folds=completed_folds,
+                        elapsed_sec=time.time() - started_at,
+                        skips_not_yet_listed=count_not_yet_listed(scoring_rows),
+                    )
     finally:
         if executor_context is not None:
             executor_context.shutdown(wait=True)
@@ -863,6 +903,7 @@ def build_data_config_manifest(cache_dir: Path, snapshot_path: Path, candidates:
     code_files = [
         Path("strategy_validation.py"),
         Path("validation_account.py"),
+        Path("validation_preflight.py"),
         Path("research_portfolio.py"),
         Path("historical_market_data.py"),
         Path("backtest_statistics.py"),
@@ -1058,6 +1099,8 @@ def render_report(
                 "data_config_hashes.json",
                 "data_coverage.csv",
                 "scoring_coverage.csv",
+                "preflight_coverage.json",
+                "run_progress.json",
                 "coverage_gate.json",
                 "candidate_registry.json",
                 "fold_metrics.csv",
@@ -1088,7 +1131,7 @@ code{{background:#F4F5F7;padding:2px 5px;border-radius:4px}}
 <section data-contract-section="key-findings"><h2>{'最终测试否决候选，继续使用基线' if status == 'baseline_retained' else '候选通过全部最终门槛' if status == 'candidate_passed' else '网络与产物链路完成冒烟'}</h2><p>门槛必须同时成立；任何一项失败都会保留基线。下表直接列出最终测试、成本压力、跨交易所方向和盈利集中度证据。</p><div class="scroll">{gate_evidence}</div><h3>最终测试与跨交易所指标</h3><div class="scroll">{test_evidence}</div><h3>验证期候选收益增量</h3><p>图中横轴是候选相对基线的每笔净收益增量；蓝色只表示通过验证期联合门槛，不表示获得新的样本外有效性或交易授权。</p>{chart_html}<div class="scroll">{html_table(comparison,['candidate','family','delta','ci_low','ci_high','p_value','q_value','fold_positive_ratio','symbol_nonworse_ratio','max_drawdown_ratio','validation_gate'],{'delta','ci_low','ci_high','fold_positive_ratio','symbol_nonworse_ratio'})}</div></section>
 <section data-contract-section="scope-data-and-metric-definitions"><h2>研究范围与指标定义</h2><p>研究区间为 {html.escape(str(manifest.get('start')))} 至 {html.escape(str(manifest.get('end')))}，使用 {html.escape(str(manifest.get('interval','15m')))} K线；冻结池含 {manifest.get('binance_symbols',0)} 个 Binance USD-M 永续，OKX复核含 {manifest.get('okx_symbols_evaluated',0)} 个 SWAP。期望收益是每笔接受交易扣除成本与资金费后的算术均值。{metric_definition} 胜率区间使用 Wilson 95% 区间。{cost_definition}</p><p>资金费率和OI按源事件时间在信号K线收盘前作as-of匹配；实际发布时间与可得时间仍需独立核验。OI比率是最新15分钟值除以前19个值的均值；OKX的OI明确使用 Binance USD-M 对应合约作为代理。</p></section>
 <section data-contract-section="methodology"><h2>固定候选与时间样本外设计</h2><p>最后20%时间定义为冻结最终测试窗口；是否尚未曝光须由独立协议证明，恢复旧报告始终属于已曝光诊断；前80%采用240天训练、60天验证、每60天滚动一次，并在分段间隔离96根15分钟K线。候选只改变一个参数族，不在训练窗内连续拟合。验证期增量使用UTC周分块的 {manifest.get('bootstrap_iterations',2000)} 次bootstrap和固定种子 {manifest.get('bootstrap_seed',20260620)}，随后执行BH-FDR 0.10校正。</p><div class="scroll">{html_table(fold_metrics,['candidate','fold','validation_start','validation_end','total_trades','win_rate','expectancy','max_drawdown'],{'win_rate','expectancy','max_drawdown'},50)}</div><h3>探索性分组只用于提出假设</h3><p>下表仅包含至少 {manifest.get('min_group_trades',30)} 笔的单维或预声明二维分组；完整8维联合表仅作为原始诊断，不参与候选生成或晋级。</p><div class="scroll">{html_table(group_stats,['group_dimensions','group_value','trades','win_rate','win_rate_ci_low','win_rate_ci_high','avg_return'],{'win_rate','win_rate_ci_low','win_rate_ci_high','avg_return'},40)}</div></section>
-<section data-contract-section="limitations-uncertainty-and-robustness-checks"><h2>稳健性与仍然存在的限制</h2><ul><li>RESEARCH_ONLY：未设定真实客户资金和绝对经济目标，不因筛选通过而授权交易；新样本外有效性需另行冻结与补证。</li><li>所有请求、已评估、失败品种在 coverage_gate.json 冻结；缺失账户、资金费、完整覆盖均阻断正式筛选。</li><li>候选验证增量经过周分块bootstrap与FDR校正，但最终候选只有 {int(candidate_test.get('total_trades',0)) if candidate_test else 0} 笔；低于100笔门槛时不作晋级解释。</li><li>OKX使用自身K线与官方历史资金费率；OI使用 Binance USD-M 代理，不能视为OKX原生持仓结构。</li><li>品种池按研究日快照冻结，因此仍存在幸存者、上市时间与当前市值选择偏差。</li><li>不同上市日期导致单品种历史长度不同；覆盖报告保留每个品种的首尾时间和缺失比例。</li><li>晚上市品种只在上市后参与评分（每品种从 max(score_start, 该品种首根真实K线) 起）；逐品种 scoring_start 见 scoring_coverage.csv。全局 data_coverage.csv 列含上市前区间，仅为诊断比，不是本评分闸门；这不是 20260621 旧报告的语义。</li><li>生产 <code>config.yaml</code> 运行前后哈希一致，未部署、未重启服务。</li></ul></section>
+<section data-contract-section="limitations-uncertainty-and-robustness-checks"><h2>稳健性与仍然存在的限制</h2><ul><li>RESEARCH_ONLY：未设定真实客户资金和绝对经济目标，不因筛选通过而授权交易；新样本外有效性需另行冻结与补证。</li><li>所有请求、已评估、失败品种在 coverage_gate.json 冻结；缺失账户、资金费、完整覆盖均阻断正式筛选。</li><li>候选验证增量经过周分块bootstrap与FDR校正，但最终候选只有 {int(candidate_test.get('total_trades',0)) if candidate_test else 0} 笔；低于100笔门槛时不作晋级解释。</li><li>OKX使用自身K线与官方历史资金费率；OI使用 Binance USD-M 代理，不能视为OKX原生持仓结构。</li><li>品种池按研究日快照冻结，因此仍存在幸存者、上市时间与当前市值选择偏差。</li><li>不同上市日期导致单品种历史长度不同；覆盖报告保留每个品种的首尾时间和缺失比例。</li><li>晚上市品种只在上市后参与评分（每品种从 max(score_start, 该品种首根真实K线) 起）；逐品种 scoring_start 见 scoring_coverage.csv。全局 data_coverage.csv 列含上市前区间，仅为诊断比，不是本评分闸门；这不是 20260621 旧报告的语义。</li><li>折窗完全早于上市的品种记为 skips.not_yet_listed={manifest.get('skips', {}).get('not_yet_listed', 0)}（skip_reason=not_yet_listed），排除在评分完备性分母外，不计入通过也不计入覆盖失败；真实覆盖失败 / would_reject 仍阻断正式筛选。</li><li>增量 run_progress.json 的 promotion_authority 恒为 false；仅终局 manifest.json 存在且 phase=done 时可谈晋级权威。</li><li>生产 <code>config.yaml</code> 运行前后哈希一致，未部署、未重启服务。</li></ul></section>
 <section data-contract-section="recommended-next-steps"><h2>建议下一步</h2><p>{'候选只能进入后续模拟盘一致性验证，不能直接实盘。' if status == 'candidate_passed' else '执行完整两年多品种验证。' if status == 'smoke_only' else '继续积累新样本；不要因本次未晋级而放宽统计门槛。'}</p></section>
 <section data-contract-section="further-questions"><h2>仍需持续观察</h2><p>下一阶段须先冻结未曝光样本与客户经济目标，并补足两交易所资金费原始来源与覆盖证据；工程回放结果不授权下单或启动服务。</p></section>
 </main></body></html>"""
@@ -1182,7 +1225,74 @@ def run_validation(args: argparse.Namespace) -> Path:
     if not windows:
         raise RuntimeError("history window is too short for the configured 240d/60d walk-forward")
 
-    fold_metrics, validation_trades, validation_symbol_metrics, scoring_rows = evaluate_validation_candidates(datasets, candidates, windows, args)
+    # Knife 1: listing/fold coverage preflight before expensive candidate evaluation.
+    preflight_datasets = {"binance": datasets}
+    universe_sha = None
+    snapshot_path = output_dir / "universe_snapshot.json"
+    if snapshot_path.exists():
+        universe_sha = sha256_file(snapshot_path)
+    preflight = run_coverage_preflight(
+        preflight_datasets,
+        windows,
+        step=interval_ms(args.interval),
+        output_dir=output_dir,
+        coverage_semantics=COVERAGE_SEMANTICS,
+        universe_sha256=universe_sha,
+    )
+    preflight_rejects = int(preflight["summary"].get("would_reject", 0))
+    if preflight_rejects and not args.smoke:
+        write_run_progress(
+            output_dir,
+            phase="failed",
+            current_fold=None,
+            completed_folds=[],
+            elapsed_sec=0.0,
+            skips_not_yet_listed=int(preflight["summary"].get("skip_not_yet_listed", 0)),
+            last_error=f"preflight would_reject={preflight_rejects} summary={preflight['summary']}",
+        )
+        print(f"preflight blocked evaluation: {preflight['summary']}", file=sys.stderr)
+        raise ValueError(f"coverage preflight would_reject={preflight_rejects}; see preflight_coverage.json")
+
+    progress_started_at = time.time()
+    scoring_rows: list[dict[str, Any]] = []
+    write_run_progress(
+        output_dir,
+        phase="evaluating",
+        current_fold=str(windows[0]["fold"]) if windows else None,
+        completed_folds=[],
+        elapsed_sec=0.0,
+        skips_not_yet_listed=int(preflight["summary"].get("skip_not_yet_listed", 0)),
+    )
+    try:
+        fold_metrics, validation_trades, validation_symbol_metrics, scoring_rows = evaluate_validation_candidates(
+            datasets,
+            candidates,
+            windows,
+            args,
+            output_dir=output_dir,
+            progress_started_at=progress_started_at,
+        )
+    except Exception as exc:
+        write_run_progress(
+            output_dir,
+            phase="failed",
+            current_fold=None,
+            completed_folds=[],
+            elapsed_sec=time.time() - progress_started_at,
+            skips_not_yet_listed=count_not_yet_listed(scoring_rows)
+            if scoring_rows
+            else int(preflight["summary"].get("skip_not_yet_listed", 0)),
+            last_error=str(exc),
+        )
+        raise
+    write_run_progress(
+        output_dir,
+        phase="finalizing",
+        current_fold=None,
+        completed_folds=[str(window["fold"]) for window in windows],
+        elapsed_sec=time.time() - progress_started_at,
+        skips_not_yet_listed=count_not_yet_listed(scoring_rows),
+    )
     comparison = compare_candidates(candidates, fold_metrics, validation_trades, validation_symbol_metrics, args.bootstrap_iterations, args.seed)
     selected_name: str | None = None
     if not args.smoke and not comparison.empty:
@@ -1197,7 +1307,7 @@ def run_validation(args: argparse.Namespace) -> Path:
 
     def _record_final_scoring(rows: list[dict[str, Any]], fold: str) -> None:
         for row in rows:
-            item = {**row, "fold": fold}
+            item = _normalize_scoring_row(row, fold)
             key = (str(item["exchange"]), str(item["symbol"]), fold)
             previous = final_scoring.get(key)
             if previous is not None and previous != item:
@@ -1256,7 +1366,7 @@ def run_validation(args: argparse.Namespace) -> Path:
 
     all_validation_trades = [row for rows in validation_trades.values() for row in rows]
     pd.DataFrame(all_validation_trades).to_csv(output_dir / "validation_trades.csv", index=False)
-    fold_metrics.to_csv(output_dir / "fold_metrics.csv", index=False)
+    atomic_write_csv(output_dir / "fold_metrics.csv", fold_metrics)
     pd.DataFrame(windows).to_csv(output_dir / "walk_forward_folds.csv", index=False)
     comparison.to_csv(output_dir / "candidate_comparison.csv", index=False)
     coverage_frame = pd.DataFrame(coverage_rows)
@@ -1265,7 +1375,7 @@ def run_validation(args: argparse.Namespace) -> Path:
     # global diagnostic columns (which include pre-listing intervals).
     if final_scoring:
         merged_scoring = {
-            (str(row["exchange"]), str(row["symbol"]), str(row["fold"])): row
+            (str(row["exchange"]), str(row["symbol"]), str(row["fold"])): _normalize_scoring_row(row, str(row["fold"]))
             for row in scoring_rows
         }
         for key, row in final_scoring.items():
@@ -1274,8 +1384,18 @@ def run_validation(args: argparse.Namespace) -> Path:
                 raise ValueError(f"inconsistent per-symbol scoring coverage across windows: {key}")
             merged_scoring[key] = row
         scoring_rows = list(merged_scoring.values())
-    pd.DataFrame(scoring_rows, columns=SCORING_COVERAGE_COLUMNS).to_csv(
-        output_dir / "scoring_coverage.csv", index=False
+    else:
+        scoring_rows = [_normalize_scoring_row(row, str(row.get("fold", ""))) for row in scoring_rows]
+    # B1: completeness is asserted only on non-skip rows; skip rows stay explicit.
+    required_scoring = [
+        row for row in scoring_rows if not row.get("skip_reason")
+    ]
+    if any(int(row.get("scoring_missing_bars", 0) or 0) != 0 for row in required_scoring):
+        raise ValueError("scoring_missing_bars must be 0 for non-skip scoring coverage rows")
+    skip_not_yet_listed_count = count_not_yet_listed(scoring_rows)
+    atomic_write_csv(
+        output_dir / "scoring_coverage.csv",
+        pd.DataFrame(scoring_rows, columns=SCORING_COVERAGE_COLUMNS),
     )
     group_source = pd.DataFrame(trade_records(final_test_trades)) if final_test_trades else pd.DataFrame(validation_trades.get("baseline", []))
     group_stats, full_groups = build_exploratory_group_tables(group_source, min_trades=args.min_group_trades) if not group_source.empty else (pd.DataFrame(), pd.DataFrame())
@@ -1285,6 +1405,7 @@ def run_validation(args: argparse.Namespace) -> Path:
     production_config_hash_after = sha256_file(production_config_path) if production_config_path.exists() else None
     if production_config_hash_after != production_config_hash_before:
         raise RuntimeError("production config.yaml changed during validation; refusing to finalize artifacts")
+    preflight_summary = preflight.get("summary", {})
     manifest = {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "start": start.isoformat(),
@@ -1315,6 +1436,10 @@ def run_validation(args: argparse.Namespace) -> Path:
         "prior_report": getattr(args, "_prior_report", None),
         "sample_authority": "exposed_historical_diagnostic" if getattr(args, "_prior_report", None) else "requires_independent_unexposed_oos_protocol",
         "test_summary": test_summary,
+        "skips": {"not_yet_listed": skip_not_yet_listed_count},
+        "preflight_summary": preflight_summary,
+        "skip_not_yet_listed_count": skip_not_yet_listed_count,
+        "would_reject_count": int(preflight_summary.get("would_reject", 0)),
     }
     write_json(output_dir / "manifest.json", manifest)
     write_json(output_dir / "test_summary.json", test_summary)
@@ -1323,6 +1448,14 @@ def run_validation(args: argparse.Namespace) -> Path:
     # Freeze artifact hashes after all report files are present.
     hashes = {str(path.relative_to(output_dir)): sha256_file(path) for path in sorted(output_dir.rglob("*")) if path.is_file()}
     write_json(output_dir / "artifact_hashes.json", hashes)
+    write_run_progress(
+        output_dir,
+        phase="done",
+        current_fold=None,
+        completed_folds=[str(window["fold"]) for window in windows],
+        elapsed_sec=time.time() - progress_started_at,
+        skips_not_yet_listed=skip_not_yet_listed_count,
+    )
     print(f"验证完成: {report_path.resolve()}")
     return report_path
 

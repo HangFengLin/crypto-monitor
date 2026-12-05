@@ -198,9 +198,11 @@ candidates:
 - `data_coverage.csv`：各品种 K 线、资金费率和 OI 覆盖情况。这些是**全局诊断列，包含
   上市前区间**，不是评分闸门；本文件不因按品种评分而改变列或语义。
 - `scoring_coverage.csv`：按品种评分覆盖证据，每个 (exchange, symbol, fold) 一行，列为
-  `exchange,symbol,fold,scoring_start,scoring_end,scoring_expected_bars,scoring_bars,scoring_missing_bars,coverage_semantics`。
+  `exchange,symbol,fold,scoring_start,scoring_end,scoring_expected_bars,scoring_bars,scoring_missing_bars,coverage_semantics,skip_reason`。
   `scoring_start`/`scoring_end` 为 UTC 毫秒时间戳，`scoring_expected_bars = (scoring_end - scoring_start)/step`，
-  `scoring_missing_bars` 必须为 0，`coverage_semantics` 固定为 `per_symbol_listing_first_bar`。
+  非 skip 行的 `scoring_missing_bars` 必须为 0，`coverage_semantics` 固定为 `per_symbol_listing_first_bar`。
+  折窗完全早于上市的品种写显式行 `skip_reason=not_yet_listed`（`scoring_missing_bars=0`），见下文 B1。
+- `preflight_coverage.json` / `run_progress.json`：上市预检与逐折进度产物，见「预检 / 进度产物」。
 - `coverage_gate.json`：每个交易所请求、已评估、失败及异常品种名单和哈希。任一冻结
   品种准备失败会在筛选前停止，仍保存覆盖错误，不能生成晋级结果。
 - `account_contract.json`、`account_replays/`：原账户合同字节及统一资金回放的成交、
@@ -238,6 +240,44 @@ bar 的 open_time（不合成、不前向填充）。
 默认 `--min-group-trades 30`，统计输出包含 Wilson 95% 胜率区间、按 UTC 周分块的
 bootstrap 区间，以及候选间比较的 BH-FDR 0.10 校正。最终 20% 测试集只在选定候选后
 运行一次；若没有候选通过，正确结果就是保留基线且不生成晋级 YAML。
+
+## 预检 / 进度产物
+
+刀1（上市/折窗预检）与刀2（逐折增量落盘）只加速信息传递，**不改晋级门槛、合同、
+资金费、C 语义或折窗跳过语义**。刀3（`--resume-dir` 断点续跑）不在本层实现。
+
+### 刀1 预检顺序
+
+`run_validation` 在 datasets + `coverage_gate.json`/`data_coverage.csv`、合同/资金费硬失败、
+`walk_forward_windows` 之后，调用 `run_coverage_preflight(...)` 写出 `preflight_coverage.json`
+（及可选 CSV）。正式模式若存在任一 `would_reject` 则非零退出，**不调用**
+`evaluate_validation_candidates`；smoke 模式默认不因 `would_reject` 硬失败，仍可写诊断分类。
+
+分类（每个 fold × exchange × symbol）只用四类：`full` | `listing_first_bar` |
+`skip_not_yet_listed` | `would_reject`。`skip_not_yet_listed` 的唯一条件是合法
+`first_bar >= score_end`；`first_bar` 缺失/不可解析 → `would_reject`（reason=
+`missing_or_unparseable_first_bar`），禁止归入 skip。预检与账户评估共用
+`classify_fold_symbol` / `scoring_coverage_ok`（`validation_preflight.py`）。
+
+### B1 — skip 行如何被闸门消费
+
+1. `skip_reason=not_yet_listed` 的行排除在评分完备性分母之外（等价 PR#9 缺席：本折不要求
+   该品种 scoring 连续、不进该折账户回放）。
+2. 「全品种 `scoring_missing_bars==0`」类断言只对 `skip_reason` 为空/缺失的行成立；skip
+   行单独计数（`skip_not_yet_listed_count` / `manifest.skips.not_yet_listed`）。
+3. 终局 `manifest.json` / 报告限制节区分 `skips.not_yet_listed` 与真实覆盖失败 /
+   `would_reject`；禁止把 skip 计成通过或失败。
+
+### B4 — 晋级权威判定
+
+`run_progress.json` 在每个 candidate × fold 完成时原子刷新（临时文件 + `os.replace`），
+字段含 `phase`（`evaluating|finalizing|failed|done`）、`promotion_authority`（**恒为
+false**）、`current_fold`、`completed_folds`、`elapsed_sec`、`skips.not_yet_listed`、
+`last_error`、`updated_at`。增量 CSV / `run_progress` **禁止**写入 `passed` /
+`promote` / 晋级布尔。
+
+读者判定「可谈晋级权威」的充要条件 = 终局 `manifest.json` 存在 **且**
+`run_progress.phase == "done"`。`phase=failed` 即使有部分 CSV 也不算通过。
 
 ## 数据源失败后的断点续跑
 

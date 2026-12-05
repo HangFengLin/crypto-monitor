@@ -223,7 +223,7 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             self.assertEqual(rows["LATE"]["coverage_semantics"], COVERAGE_SEMANTICS)
 
     def test_window_ending_before_listing_skips_the_symbol(self):
-        """A fold that ends before listing has no scoring coverage for it."""
+        """A fold that ends before listing writes an explicit skip audit row."""
         with tempfile.TemporaryDirectory() as directory:
             data, start, _end, args, first_bar = late_listing_fixture(directory)
             args._account_output_dir = str(Path(directory) / "out")
@@ -236,7 +236,11 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
                 )
             self.assertTrue(trades)
             self.assertTrue(all(trade.symbol != "LATE" for trade in trades))
-            self.assertEqual([row["symbol"] for row in scoring_rows], ["A"])
+            rows = {row["symbol"]: row for row in scoring_rows}
+            self.assertEqual(set(rows), {"A", "LATE"})
+            self.assertEqual(rows["LATE"]["skip_reason"], "not_yet_listed")
+            self.assertEqual(rows["LATE"]["scoring_missing_bars"], 0)
+            self.assertEqual(rows["A"].get("skip_reason", ""), "")
 
     def test_post_listing_gap_is_still_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -431,7 +435,8 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             self.assertEqual(len(scoring), len(data))
             self.assertEqual(set(scoring["fold"]), {"smoke"})
             self.assertEqual(set(scoring["exchange"]), {"binance"})
-            self.assertTrue((scoring["scoring_missing_bars"] == 0).all())
+            required = scoring[scoring["skip_reason"].fillna("").eq("")]
+            self.assertTrue((required["scoring_missing_bars"] == 0).all())
             self.assertTrue((scoring["coverage_semantics"] == "per_symbol_listing_first_bar").all())
             rows = scoring.set_index("symbol")
             end_ms = int(end.timestamp() * 1000)
@@ -449,12 +454,20 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             self.assertIn("e319", manifest["coverage_semantics_authority"])
             self.assertIn("上市后缺口仍拒绝", manifest["coverage_semantics_note"])
             self.assertIn("20260621", manifest["coverage_semantics_note"])
+            self.assertIn("skips", manifest)
+            self.assertEqual(manifest["skips"]["not_yet_listed"], 0)
+            progress = json.loads((report.parent / "run_progress.json").read_text())
+            self.assertEqual(progress["phase"], "done")
+            self.assertIs(progress["promotion_authority"], False)
+            self.assertTrue((report.parent / "preflight_coverage.json").exists())
 
             text = report.read_text()
             self.assertIn("晚上市品种只在上市后参与评分", text)
             self.assertIn("scoring_coverage.csv", text)
             self.assertIn("含上市前区间", text)
             self.assertIn("不是 20260621 旧报告的语义", text)
+            self.assertIn("skips.not_yet_listed", text)
+            self.assertIn("promotion_authority", text)
 
             coverage = pd.read_csv(report.parent / "data_coverage.csv")
             self.assertEqual(set(coverage.columns), coverage_columns)
@@ -578,7 +591,8 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
 
             binance_test = scoring[(scoring["exchange"] == "binance") & (scoring["fold"] == "final_test")]
             self.assertEqual(set(binance_test["symbol"]), {"A"})
-            self.assertTrue((scoring["scoring_missing_bars"] == 0).all())
+            required = scoring[scoring["skip_reason"].fillna("").eq("")]
+            self.assertTrue((required["scoring_missing_bars"] == 0).all())
 
             manifest = json.loads((report.parent / "manifest.json").read_text())
             self.assertEqual(manifest["coverage_semantics"], "per_symbol_listing_first_bar")
