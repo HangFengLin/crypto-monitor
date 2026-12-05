@@ -465,6 +465,76 @@ class BareStrategyValidationRegistryTest(unittest.TestCase):
         self.assertIn("registry_missing=true", text)
         self.assertIn("不具备正式结论资格", text)
 
+    def _render_candidate_passed_report(self, *, registry_missing: bool, experiment_registry_id: str | None):
+        import pandas as pd
+
+        import strategy_validation as validation
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory) / "report"
+            (output_dir / "account_replays").mkdir(parents=True)
+            manifest = {
+                "start": "2024-06-20T00:00:00+00:00",
+                "end": "2026-06-20T00:00:00+00:00",
+                "interval": "15m",
+                "binance_symbols": 1,
+                "okx_symbols_evaluated": 0,
+                "bootstrap_iterations": 10,
+                "bootstrap_seed": 1,
+                "min_group_trades": 30,
+                "execution_metadata": {},
+                "coverage_gate": {},
+                "sample_authority": "exposed_historical_diagnostic",
+            }
+            if registry_missing:
+                validation.apply_registry_manifest_fields(manifest, experiment_registry_id=None)
+            else:
+                validation.apply_registry_manifest_fields(
+                    manifest, experiment_registry_id=experiment_registry_id or "exp_registered"
+                )
+            test_summary = {"status": "candidate_passed", "selected_candidate": "microstructure_required"}
+            path = validation.render_report(
+                output_dir,
+                manifest,
+                pd.DataFrame(),
+                pd.DataFrame(),
+                test_summary,
+                pd.DataFrame(),
+            )
+            html = path.read_text(encoding="utf-8")
+            return html, manifest
+
+    def test_render_report_degrades_when_registry_missing_and_candidate_passed(self):
+        import strategy_validation as validation
+
+        html, manifest = self._render_candidate_passed_report(
+            registry_missing=True, experiment_registry_id=None
+        )
+        self.assertTrue(manifest.get("registry_missing") is True)
+        self.assertIn(validation.registry_degraded_summary_text(), html)
+        self.assertIn("registry_missing=true", html)
+        self.assertIn(validation.registry_degraded_decision_label(), html)
+        self.assertIn(validation.registry_degraded_findings_heading(), html)
+        self.assertNotIn("已生成研究候选文件", html)
+        self.assertNotIn("候选通过全部最终门槛", html)
+        self.assertNotIn(">候选通过<", html)
+        self.assertNotIn("正式通过", html)
+        self.assertNotIn("晋级通过", html)
+        self.assertFalse(
+            validation.allows_authoritative_candidate_path(experiment_registry_id=None, smoke=False)
+        )
+
+    def test_render_report_keeps_formal_copy_when_registered(self):
+        html, manifest = self._render_candidate_passed_report(
+            registry_missing=False, experiment_registry_id="exp_registered"
+        )
+        self.assertEqual(manifest.get("experiment_registry_id"), "exp_registered")
+        self.assertNotIn("registry_missing", manifest)
+        self.assertIn("已生成研究候选文件", html)
+        self.assertIn("候选通过全部最终门槛", html)
+        self.assertIn("候选通过", html)
+        self.assertNotIn("不具备正式结论资格", html)
+
 
 class BackfillRegistryTest(unittest.TestCase):
     def test_default_backfill_preserves_manifest_bytes(self):

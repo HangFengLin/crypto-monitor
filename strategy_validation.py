@@ -159,6 +159,23 @@ def registry_degraded_summary_text() -> str:
     )
 
 
+def is_registry_degraded_manifest(manifest: dict[str, Any]) -> bool:
+    """True when the run is an unregistered bare call (B1 informal path)."""
+    return manifest.get("registry_missing") is True
+
+
+def registry_degraded_decision_label() -> str:
+    return "非正式诊断"
+
+
+def registry_degraded_findings_heading() -> str:
+    return "门槛诊断命中（非正式；未写研究候选文件）"
+
+
+def registry_degraded_next_steps_text() -> str:
+    return "须经统一 runner 登记后重跑，方可作为正式结论；当前产物仅作诊断。"
+
+
 def validation_execution_metadata(args: argparse.Namespace) -> dict[str, Any]:
     """Pin the diagnostic accounting without claiming portfolio execution."""
     convention = getattr(args, "holding_limit_convention", "entry_bar_is_first")
@@ -1043,12 +1060,32 @@ def render_report(
         validation_expectancy = 0.0
         validation_win_rate = 0.0
         validation_max_drawdown = 0.0
-    if status == "candidate_passed":
+    registry_degraded = is_registry_degraded_manifest(manifest)
+    if registry_degraded:
+        # Bare unregistered call: never claim a generated candidate file or a formal pass.
+        summary_text = registry_degraded_summary_text()
+        decision_label = registry_degraded_decision_label()
+        findings_heading = (
+            registry_degraded_findings_heading()
+            if status == "candidate_passed"
+            else ("网络与产物链路完成冒烟" if status == "smoke_only" else "最终测试否决候选，继续使用基线")
+        )
+        next_steps_text = registry_degraded_next_steps_text()
+    elif status == "candidate_passed":
         summary_text = "候选通过冻结研究筛选门槛与账户口径检查，已生成研究候选文件；RESEARCH_ONLY，不授权交易。"
+        decision_label = "候选通过"
+        findings_heading = "候选通过全部最终门槛"
+        next_steps_text = "候选只能进入后续模拟盘一致性验证，不能直接实盘。"
     elif status == "smoke_only":
         summary_text = "官方数据、时间对齐、候选回放和报告产物冒烟完成；一周样本不用于参数晋级判断。"
+        decision_label = "仅冒烟"
+        findings_heading = "网络与产物链路完成冒烟"
+        next_steps_text = "执行完整两年多品种验证。"
     else:
         summary_text = "没有候选通过全部门槛，基线策略保持不变；这避免了根据噪声自动改写生产参数。"
+        decision_label = "保留基线"
+        findings_heading = "最终测试否决候选，继续使用基线"
+        next_steps_text = "继续积累新样本；不要因本次未晋级而放宽统计门槛。"
     chart_html = "".join(f'<figure><img src="{html.escape(path.name)}" alt="候选收益增量图"></figure>' for path in charts)
     if not charts:
         chart_html = '<p class="muted">当前数据不足以形成诚实的候选比较图，保留精确表格。</p>'
@@ -1162,12 +1199,12 @@ code{{background:#F4F5F7;padding:2px 5px;border-radius:4px}}
 </style></head><body><main>
 <header data-contract-section="title"><h1>抗过拟合策略验证报告</h1></header>
 <section data-contract-section="technical-summary"><h2>技术摘要</h2><div class="summary"><strong>{html.escape(summary_text)}</strong><p>验证期入选候选：<code>{html.escape(selected_display)}</code>。研究结论由冻结时间窗口及全部稳健性门槛决定；已曝光历史重放不构成新的样本外证据。</p>
-<div class="kpis"><div class="kpi"><strong>{'保留基线' if status == 'baseline_retained' else '候选通过' if status == 'candidate_passed' else '仅冒烟'}</strong><span>最终决策</span></div><div class="kpi"><strong>{html.escape(selected_display)}</strong><span>验证期入选候选</span></div><div class="kpi"><strong>{manifest.get('binance_symbols',0)}</strong><span>Binance研究品种</span></div><div class="kpi"><strong>{validation_trades}</strong><span>基线验证交易</span></div><div class="kpi"><strong>{validation_win_rate:.2%}</strong><span>基线验证胜率</span></div><div class="kpi"><strong>{validation_expectancy:.3%}</strong><span>基线验证期望</span></div><div class="kpi"><strong>{validation_max_drawdown:.2%}</strong><span>最差fold回撤</span></div><div class="kpi"><strong>{manifest.get('okx_symbols_evaluated',0)}</strong><span>OKX已复核品种</span></div></div></div></section>
-<section data-contract-section="key-findings"><h2>{'最终测试否决候选，继续使用基线' if status == 'baseline_retained' else '候选通过全部最终门槛' if status == 'candidate_passed' else '网络与产物链路完成冒烟'}</h2><p>门槛必须同时成立；任何一项失败都会保留基线。下表直接列出最终测试、成本压力、跨交易所方向和盈利集中度证据。</p><div class="scroll">{gate_evidence}</div><h3>最终测试与跨交易所指标</h3><div class="scroll">{test_evidence}</div><h3>验证期候选收益增量</h3><p>图中横轴是候选相对基线的每笔净收益增量；蓝色只表示通过验证期联合门槛，不表示获得新的样本外有效性或交易授权。</p>{chart_html}<div class="scroll">{html_table(comparison,['candidate','family','delta','ci_low','ci_high','p_value','q_value','fold_positive_ratio','symbol_nonworse_ratio','max_drawdown_ratio','validation_gate'],{'delta','ci_low','ci_high','fold_positive_ratio','symbol_nonworse_ratio'})}</div></section>
+<div class="kpis"><div class="kpi"><strong>{html.escape(decision_label)}</strong><span>最终决策</span></div><div class="kpi"><strong>{html.escape(selected_display)}</strong><span>验证期入选候选</span></div><div class="kpi"><strong>{manifest.get('binance_symbols',0)}</strong><span>Binance研究品种</span></div><div class="kpi"><strong>{validation_trades}</strong><span>基线验证交易</span></div><div class="kpi"><strong>{validation_win_rate:.2%}</strong><span>基线验证胜率</span></div><div class="kpi"><strong>{validation_expectancy:.3%}</strong><span>基线验证期望</span></div><div class="kpi"><strong>{validation_max_drawdown:.2%}</strong><span>最差fold回撤</span></div><div class="kpi"><strong>{manifest.get('okx_symbols_evaluated',0)}</strong><span>OKX已复核品种</span></div></div></div></section>
+<section data-contract-section="key-findings"><h2>{html.escape(findings_heading)}</h2><p>门槛必须同时成立；任何一项失败都会保留基线。下表直接列出最终测试、成本压力、跨交易所方向和盈利集中度证据。</p><div class="scroll">{gate_evidence}</div><h3>最终测试与跨交易所指标</h3><div class="scroll">{test_evidence}</div><h3>验证期候选收益增量</h3><p>图中横轴是候选相对基线的每笔净收益增量；蓝色只表示通过验证期联合门槛，不表示获得新的样本外有效性或交易授权。</p>{chart_html}<div class="scroll">{html_table(comparison,['candidate','family','delta','ci_low','ci_high','p_value','q_value','fold_positive_ratio','symbol_nonworse_ratio','max_drawdown_ratio','validation_gate'],{'delta','ci_low','ci_high','fold_positive_ratio','symbol_nonworse_ratio'})}</div></section>
 <section data-contract-section="scope-data-and-metric-definitions"><h2>研究范围与指标定义</h2><p>研究区间为 {html.escape(str(manifest.get('start')))} 至 {html.escape(str(manifest.get('end')))}，使用 {html.escape(str(manifest.get('interval','15m')))} K线；冻结池含 {manifest.get('binance_symbols',0)} 个 Binance USD-M 永续，OKX复核含 {manifest.get('okx_symbols_evaluated',0)} 个 SWAP。期望收益是每笔接受交易扣除成本与资金费后的算术均值。{metric_definition} 胜率区间使用 Wilson 95% 区间。{cost_definition}</p><p>资金费率和OI按源事件时间在信号K线收盘前作as-of匹配；实际发布时间与可得时间仍需独立核验。OI比率是最新15分钟值除以前19个值的均值；OKX的OI明确使用 Binance USD-M 对应合约作为代理。</p></section>
 <section data-contract-section="methodology"><h2>固定候选与时间样本外设计</h2><p>最后20%时间定义为冻结最终测试窗口；是否尚未曝光须由独立协议证明，恢复旧报告始终属于已曝光诊断；前80%采用240天训练、60天验证、每60天滚动一次，并在分段间隔离96根15分钟K线。候选只改变一个参数族，不在训练窗内连续拟合。验证期增量使用UTC周分块的 {manifest.get('bootstrap_iterations',2000)} 次bootstrap和固定种子 {manifest.get('bootstrap_seed',20260620)}，随后执行BH-FDR 0.10校正。</p><div class="scroll">{html_table(fold_metrics,['candidate','fold','validation_start','validation_end','total_trades','win_rate','expectancy','max_drawdown'],{'win_rate','expectancy','max_drawdown'},50)}</div><h3>探索性分组只用于提出假设</h3><p>下表仅包含至少 {manifest.get('min_group_trades',30)} 笔的单维或预声明二维分组；完整8维联合表仅作为原始诊断，不参与候选生成或晋级。</p><div class="scroll">{html_table(group_stats,['group_dimensions','group_value','trades','win_rate','win_rate_ci_low','win_rate_ci_high','avg_return'],{'win_rate','win_rate_ci_low','win_rate_ci_high','avg_return'},40)}</div></section>
 <section data-contract-section="limitations-uncertainty-and-robustness-checks"><h2>稳健性与仍然存在的限制</h2><ul><li>RESEARCH_ONLY：未设定真实客户资金和绝对经济目标，不因筛选通过而授权交易；新样本外有效性需另行冻结与补证。</li><li>所有请求、已评估、失败品种在 coverage_gate.json 冻结；缺失账户、资金费、完整覆盖均阻断正式筛选。</li><li>候选验证增量经过周分块bootstrap与FDR校正，但最终候选只有 {int(candidate_test.get('total_trades',0)) if candidate_test else 0} 笔；低于100笔门槛时不作晋级解释。</li><li>OKX使用自身K线与官方历史资金费率；OI使用 Binance USD-M 代理，不能视为OKX原生持仓结构。</li><li>品种池按研究日快照冻结，因此仍存在幸存者、上市时间与当前市值选择偏差。</li><li>不同上市日期导致单品种历史长度不同；覆盖报告保留每个品种的首尾时间和缺失比例。</li><li>晚上市品种只在上市后参与评分（每品种从 max(score_start, 该品种首根真实K线) 起）；逐品种 scoring_start 见 scoring_coverage.csv。全局 data_coverage.csv 列含上市前区间，仅为诊断比，不是本评分闸门；这不是 20260621 旧报告的语义。</li><li>折窗完全早于上市的品种记为 skips.not_yet_listed={manifest.get('skips', {}).get('not_yet_listed', 0)}（skip_reason=not_yet_listed），排除在评分完备性分母外，不计入通过也不计入覆盖失败；真实覆盖失败 / would_reject 仍阻断正式筛选。</li><li>增量 run_progress.json 的 promotion_authority 恒为 false；仅终局 manifest.json 存在且 phase=done 时可谈晋级权威。</li><li>生产 <code>config.yaml</code> 运行前后哈希一致，未部署、未重启服务。</li></ul></section>
-<section data-contract-section="recommended-next-steps"><h2>建议下一步</h2><p>{'候选只能进入后续模拟盘一致性验证，不能直接实盘。' if status == 'candidate_passed' else '执行完整两年多品种验证。' if status == 'smoke_only' else '继续积累新样本；不要因本次未晋级而放宽统计门槛。'}</p></section>
+<section data-contract-section="recommended-next-steps"><h2>建议下一步</h2><p>{html.escape(next_steps_text)}</p></section>
 <section data-contract-section="further-questions"><h2>仍需持续观察</h2><p>下一阶段须先冻结未曝光样本与客户经济目标，并补足两交易所资金费原始来源与覆盖证据；工程回放结果不授权下单或启动服务。</p></section>
 </main></body></html>"""
     path = output_dir / "report.html"
