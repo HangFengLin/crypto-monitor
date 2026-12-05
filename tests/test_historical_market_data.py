@@ -103,6 +103,7 @@ class OkxMarkPriceCandlesTest(unittest.TestCase):
                 other_bar = hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + 6 * FOUR_H), cache_dir=cache_dir, bar="1H")
                 self.assertGreater(len(fake.calls), 4)
             self.assertEqual(first, second)
+            self.assertEqual([row["timestamp"] for row in other_bar], [BASE + index * FOUR_H for index in range(6)])
             expected = cache_dir / "okx" / "swap" / "mark_price_candles" / "4h" / INST_ID / "history" / f"{BASE}_{BASE + 6 * FOUR_H}.json"
             self.assertTrue(expected.exists())
             self.assertTrue((cache_dir / "okx" / "swap" / "mark_price_candles" / "1h" / INST_ID / "history" / f"{BASE}_{BASE + 6 * FOUR_H}.json").exists())
@@ -118,20 +119,19 @@ class OkxMarkPriceCandlesTest(unittest.TestCase):
             self.assertEqual(stats, {"pages": 0, "exhausted": True})
 
     def test_non_advancing_or_duplicate_page_fails_closed(self):
-        stuck = lambda *_a, **_k: {"code": "0", "data": [candle(BASE + 6 * FOUR_H, 1.0)]}
-        with patch.object(hmd, "read_json_url", stuck):
-            with self.assertRaisesRegex(ValueError, "advance"):
-                hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + 6 * FOUR_H))
+        def stuck(*_args, **_kwargs):
+            return {"code": "0", "data": [candle(BASE + 6 * FOUR_H, 1.0)]}
 
-        repeated = lambda *_a, **_k: {"code": "0", "data": [candle(BASE + FOUR_H, 1.0)]}
-        with patch.object(hmd, "read_json_url", repeated):
-            with self.assertRaisesRegex(ValueError, "advance"):
-                hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + 6 * FOUR_H))
+        def repeated(*_args, **_kwargs):
+            return {"code": "0", "data": [candle(BASE + FOUR_H, 1.0)]}
 
-        unordered = lambda *_a, **_k: {"code": "0", "data": [candle(BASE + FOUR_H, 1.0), candle(BASE + 2 * FOUR_H, 1.0)]}
-        with patch.object(hmd, "read_json_url", unordered):
-            with self.assertRaisesRegex(ValueError, "advance"):
-                hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + 6 * FOUR_H))
+        def unordered(*_args, **_kwargs):
+            return {"code": "0", "data": [candle(BASE + FOUR_H, 1.0), candle(BASE + 2 * FOUR_H, 1.0)]}
+
+        for provider in (stuck, repeated, unordered):
+            with self.subTest(provider=provider.__name__), patch.object(hmd, "read_json_url", provider):
+                with self.assertRaisesRegex(ValueError, "advance"):
+                    hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + 6 * FOUR_H))
 
     def test_page_budget_never_claims_covered_window_or_writes_cache(self):
         fake = FakeCandles(grid_bars())
@@ -159,7 +159,9 @@ class OkxMarkPriceCandlesTest(unittest.TestCase):
         self.assertEqual(rows[0]["confirm"], "")
 
     def test_api_error_code_is_not_swallowed(self):
-        failing = lambda *_a, **_k: {"code": "51000", "msg": "Parameter bar error", "data": []}
+        def failing(*_args, **_kwargs):
+            return {"code": "51000", "msg": "Parameter bar error", "data": []}
+
         with patch.object(hmd, "read_json_url", failing):
             with self.assertRaisesRegex(RuntimeError, "Parameter bar error"):
                 hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + 6 * FOUR_H))
