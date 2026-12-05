@@ -23,6 +23,9 @@ from research_portfolio import _finite, _integer, replay_portfolio
 from strategy import ProjectSignalEngine, StrategyConfig
 
 SCOPE = "synchronized_linear_perpetual_account_v1"
+# Per-symbol scoring coverage starts at max(score_start, first real bar of that
+# symbol). Post-listing gaps are still rejected; nothing is synthesized.
+COVERAGE_SEMANTICS = "per_symbol_listing_first_bar"
 EXECUTION_KEYS = {
     "initial_equity",
     "risk_fraction",
@@ -217,7 +220,15 @@ def run_account_window(
     fee_multiplier: int = 1,
     slippage_multiplier: int = 1,
     exchange: str = "binance",
+    scoring_rows: list[dict[str, Any]] | None = None,
 ):
+    """Replay one synchronized account window with per-symbol scoring coverage.
+
+    Every symbol scores from ``eff_start = max(score_start, first real bar)`` and
+    must be gap-free from there to ``score_end``; the global window, universe and
+    funding evidence stay frozen. ``scoring_rows`` optionally collects one audit
+    row per (exchange, symbol) for ``scoring_coverage.csv``.
+    """
     contract, contract_sha, directory = load_contract(args)
     if fee_multiplier not in (1, 2) or slippage_multiplier not in (1, 2):
         raise ValueError("unsupported frozen cost scenario")
@@ -232,6 +243,10 @@ def run_account_window(
     for symbol, rows in datasets.items():
         engine = ProjectSignalEngine(config)
         ready, seen = [], set()
+        # A late listing scores from its own first real bar; a full-window symbol
+        # keeps eff_start == score_start and therefore identical behaviour.
+        first_bar = min((int(bar["open_time"]) for bar in rows), default=start)
+        eff_start = max(start, first_bar)
         signal_inputs[symbol] = [bar for bar in rows if start - 250 * step <= int(bar["open_time"]) < end]
         for bar in signal_inputs[symbol]:
             time = int(bar["open_time"])
@@ -245,7 +260,7 @@ def run_account_window(
                 continue
             seen.add(identity)
             decision = int(bar["close_time"]) + 1
-            if not start <= decision < entry_end:
+            if not eff_start <= decision < entry_end:
                 continue
             setup = f"{direction}:{signal.get('divergence_time')}"
             event = dict(
@@ -261,16 +276,30 @@ def run_account_window(
                     event[key] = signal[key]
             events.append(event)
             signals[(symbol, setup)] = copy.deepcopy(signal)
-        selected = [bar for bar in rows if start <= int(bar["open_time"]) < end]
+        selected = [bar for bar in rows if eff_start <= int(bar["open_time"]) < end]
+        expected_bars = (end - eff_start) // step
         if (
             not selected
-            or selected[0]["open_time"] != start
-            or selected[-1]["close_time"] + 1 != end
-            or len(selected) * step != end - start
+            or int(selected[0]["open_time"]) != eff_start
+            or int(selected[-1]["close_time"]) + 1 != end
+            or len(selected) * step != end - eff_start
         ):
-            raise ValueError(f"complete per-symbol scoring coverage required: {symbol}")
-        preceding = [bar for bar in rows if int(bar["open_time"]) == start - step]
+            raise ValueError(f"complete per-symbol scoring coverage required: {symbol} (from {eff_start})")
+        preceding = [bar for bar in rows if int(bar["open_time"]) == eff_start - step]
         data[symbol] = preceding + selected
+        if scoring_rows is not None:
+            scoring_rows.append(
+                dict(
+                    exchange=exchange,
+                    symbol=symbol,
+                    scoring_start=eff_start,
+                    scoring_end=end,
+                    scoring_expected_bars=expected_bars,
+                    scoring_bars=len(selected),
+                    scoring_missing_bars=expected_bars - len(selected),
+                    coverage_semantics=COVERAGE_SEMANTICS,
+                )
+            )
     execution = dict(contract["execution"])
     execution["fee_rate"] *= fee_multiplier
     execution["slippage_bps"] *= slippage_multiplier

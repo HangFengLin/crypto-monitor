@@ -183,7 +183,12 @@ candidates:
 - `manifest.json`、`data_config_hashes.json`、`artifact_hashes.json`：区间、随机种子、配置、缓存数据和产物哈希。
 - `report_source_notes.json`：技术报告章节契约、图表映射、来源产物和图表省略原因。
 - `universe_snapshot.json`：不可变研究池快照及排除原因。
-- `data_coverage.csv`：各品种 K 线、资金费率和 OI 覆盖情况。
+- `data_coverage.csv`：各品种 K 线、资金费率和 OI 覆盖情况。这些是**全局诊断列，包含
+  上市前区间**，不是评分闸门；本文件不因按品种评分而改变列或语义。
+- `scoring_coverage.csv`：按品种评分覆盖证据，每个 (exchange, symbol, fold) 一行，列为
+  `exchange,symbol,fold,scoring_start,scoring_end,scoring_expected_bars,scoring_bars,scoring_missing_bars,coverage_semantics`。
+  `scoring_start`/`scoring_end` 为 UTC 毫秒时间戳，`scoring_expected_bars = (scoring_end - scoring_start)/step`，
+  `scoring_missing_bars` 必须为 0，`coverage_semantics` 固定为 `per_symbol_listing_first_bar`。
 - `coverage_gate.json`：每个交易所请求、已评估、失败及异常品种名单和哈希。任一冻结
   品种准备失败会在筛选前停止，仍保存覆盖错误，不能生成晋级结果。
 - `account_contract.json`、`account_replays/`：原账户合同字节及统一资金回放的成交、
@@ -199,6 +204,24 @@ candidates:
 账户净值包含收盘时的持仓浮盈亏；它不能证明盘中最坏回撤，也不能代替真实保证金、
 强平和盘口成本验收。资金费文件的 `complete` 和来源声明需要独立复核，哈希只能证明
 绑定与字节完整性。程序筛选通过仍为 `RESEARCH_ONLY`，不等于通过绝对经济目标。
+
+## 按品种上市首 bar 起评分
+
+每个品种 s 的评分/账户窗口是 `[eff_start(s), score_end)`，其中
+`eff_start(s) = max(score_start, first_bar(s))`，`first_bar(s)` 是数据集中该品种首根真实
+bar 的 open_time（不合成、不前向填充）。
+
+- 硬门槛按品种保留：上市后任何内部缺口仍然拒绝；不缩池、不挪全局窗口、不合成或填充 bar。
+- `first_bar(s) <= score_start` 的品种行为与旧实现逐字节一致。
+- 信号预热不变：`len(ready) < 100` 时引擎返回 wait；调用方的 `ready[-250:]` 只是传递上限，
+  不是门槛，不引入 `first_bar + 250*step`，也不加严。
+- 资金费不放松：仍按每品种自身 bar 覆盖校验 `complete`、`start <= bars_start`、`end >= bars_end`；
+  晚上市品种证据（`start` 为研究窗起点、`records` 起于上市后）在 `bars_start = first_bar(s)`
+  下通过，上市后缺任一所需结算仍拒绝。
+- 审计字段：`manifest.json` 写入 `coverage_semantics="per_symbol_listing_first_bar"`、
+  `coverage_semantics_authority`（含 owner 授权与设计 sha256）、
+  `coverage_semantics_note`（上市后缺口仍拒绝；全局 `data_coverage.csv` 列含上市前诊断，
+  非本闸门；**这不是 20260621 旧报告的语义**）。逐品种 `scoring_start` 见 `scoring_coverage.csv`。
 
 默认 `--min-group-trades 30`，统计输出包含 Wilson 95% 胜率区间、按 UTC 周分块的
 bootstrap 区间，以及候选间比较的 BH-FDR 0.10 校正。最终 20% 测试集只在选定候选后

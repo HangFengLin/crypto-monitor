@@ -102,6 +102,42 @@ OKX 官方资金费归档（下载中心 `module=3`）只有 `instrument_name,fu
 账户合同、窗口、交易所、成本倍数和执行源码 SHA。逐笔记录净损益须与最终账户净值
 变化对账。成本压力重新运行账户，手续费率和滑点各乘二；资金费源不变。
 
+## 按品种上市首 bar 起评分（覆盖语义）
+
+`run_account_window` 对每个品种 s 使用：
+
+```
+first_bar(s) = 数据集中该品种首根真实 bar 的 open_time（不合成、不前向填充）
+eff_start(s) = max(score_start, first_bar(s))
+```
+
+- 评分/账户窗口是 `[eff_start(s), score_end)`。硬门槛按品种保留：
+  `eff_start(s) <= open_time < score_end` 的 bar 必须非空、首 bar open 等于 `eff_start(s)`、
+  末 bar close+1 等于 `score_end`、`len(selected)*step == score_end-eff_start(s)`；
+  **上市后任何内部缺口仍然拒绝**，不合成、不填充、不缩池、不挪全局窗口。
+- `first_bar(s) <= score_start` 的品种 `eff_start == score_start`，数据、事件、逐笔结果和
+  净值与改动前逐字节一致（黄金回归）。
+- 前一根 bar（`eff_start - step`）只作为执行参考；晚上市品种没有这一根时直接省略。
+- 信号预热不变：`ProjectSignalEngine.detect` 在 `len(ready) < 100` 时返回 wait，调用方的
+  `ready[-250:]` 只是传递上限，不是门槛；不引入 `first_bar + 250*step`，也不加严。
+- 资金费不放松：`_funding_calendar` 仍按每品种自身 bar 覆盖校验
+  `complete is True and start <= bars_start and end >= bars_end`。晚上市品种的既有证据
+  （`start` 为研究窗起点、`records` 起于上市之后）在 `bars_start = first_bar(s)` 下通过；
+  上市后缺任一所需结算（例如证据 `start` 晚于该品种首根 bar）仍然拒绝。
+- `data_coverage.csv` 的全局列（含 `funding_coverage`、`kline_coverage`）是**含上市前区间**
+  的诊断比，不是本评分闸门；本闸门只看上市后。
+
+审计产物：每次正式运行额外写 `scoring_coverage.csv`，每个 (exchange, symbol, fold) 一行：
+
+```
+exchange,symbol,fold,scoring_start,scoring_end,scoring_expected_bars,scoring_bars,scoring_missing_bars,coverage_semantics
+```
+
+`scoring_start`/`scoring_end` 为 UTC 毫秒时间戳，`scoring_expected_bars = (scoring_end - scoring_start)/step`，
+`scoring_missing_bars` 必须为 0，`coverage_semantics` 固定为 `per_symbol_listing_first_bar`。
+`manifest.json` 同时写入 `coverage_semantics`、`coverage_semantics_authority`、
+`coverage_semantics_note` 三个字段；该语义**不是** 20260621 旧报告的语义。
+
 原合同的完整字节 SHA 随实验冻结。同一协议恢复允许移动合同路径，但不允许改变风险
 或成本数值；报告恢复始终写入新目录。已曝光样本仍然已曝光，程序生成候选文件只表示
 满足既有研究筛选条件，不能证明新样本外有效性或授权交易。
