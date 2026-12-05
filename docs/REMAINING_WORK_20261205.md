@@ -36,6 +36,15 @@
 - 双孕线等研究证据的持久归档（保留负结果与数据边界；不重新调参、不使用未曝光数据）。
 - 本地同盘备份的异盘/异地保全；PR #1/#2/#4 的处置；长期 SLO 优化。
 
+## CI 归因与证据边界（评审/总监补充）
+
+- 本仓库 CI（`.github/workflows/ci.yml`）只做：Linux runner + Python 3.11 + `locks/validation-py311-linux-x86_64.txt` 安装、ruff、compileall、mypy、unittest+coverage、`research_projects/trend_portfolio_v1` 测试、`docker build`、`--network none` 的 `scripts/image_smoke.py`，以及产物上传；**没有 deploy job**。
+- **`ci.yml` 没有前端 job**：前端 103 用例、`build:vps` 与 lint 只是本地历史证据，不能称为 GitHub CI 或远端前端通过。
+- 所有远端结论只按本次实际 run 的日志与绑定 SHA 归因；新 SHA 不得沿用旧绿（本地或旧 run 的绿色都不迁移）。
+- 必需检查名为 `test`；不绕过分支保护（工作流文件不得改名以规避）。
+- PR #3 的三个发布提交已包含在本分支；在主人另行授权前，本 PR 不应作为与 PR #3 竞争的合并入口；旧 PR 处置属阶段二（只在新 PR 说明，不修改旧 PR）。
+- PR #4 不包含在本分支：其提交不是本分支祖先，无 `monitor_support/` 模块，`code_fingerprint` 仍覆盖三个 pattern 模块。
+
 ## 未验证边界（不得据此发布）
 
 - GitHub CI 结论以远端运行日志为准；Docker build 与 `--network none` image_smoke 由 CI 补齐，上传前未在本地验证。
