@@ -21,15 +21,22 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 | `source_commit` | 是 | 输入源码**完整** 40 位小写 SHA，且必须存在于候选仓库 |
 | `build_context.path` | 是 | 构建上下文目录（绝对路径或相对 `--repo-root`） |
 | `build_context.mode` | 是 | `incremental_web`（`deploy/jindan-v1/Dockerfile.web`）或 `full`（根 `Dockerfile`） |
+| `build_context.provenance.kind` | 是 | `git_checkout` 或 `export_directory`；**自填声明不再单独过关** |
+| `build_context.provenance.generated` | 否 | 生成产物允许清单，见"生成产物契约" |
+| `build_context.provenance.declared_files` | 否 | 未跟踪但属于构建输入的文件：`{相对路径: sha256}`，逐项核对 |
+| `build_context.provenance.content_manifest` | `export_directory` 必填 | `{"path": "<上下文内相对路径>"}`，指向内容清单 |
 | `dependency_lock.path` / `.sha256` | 是 | 依赖锁文件及其 SHA-256，必须与上下文内实际文件一致 |
 | `override.path` / `.sha256` | 是 | Compose override 文件及其 SHA-256 |
 | `compose.project` / `compose.service` | 是 | 必须分别是 `crypto-project` / `crypto-project` |
-| `compose.files` | 是 | 参与本次发布的 compose 文件（相对构建上下文） |
-| `compose.expected_volumes` | 建议 | 期望的持久卷集合，必须与服务实际声明一致 |
+| `compose.files` | 是 | **非空 `list[str]`**；字符串、dict、null、空 list、含非字符串元素都失败 |
+| `compose.expected_volumes` | 是 | **必需**、非空 `list[str]`；缺省或类型错误都失败，不得假通过 |
 | `expected_baseline` | 是 | 预期现行基线，至少给出 `image_id` 或 `code_fingerprint` 之一 |
 | `observed_baseline` | 是 | 操作者**实际观测**到的现行基线，必须与预期逐字段相等 |
 | `candidate.image_id` | 是 | 待发布镜像 ID，必须是 `sha256:<64 hex>` 且不等于现行基线 |
-| `manifest.path` | 否 | 已填写的发布清单；其 `source_commit`、`current_baseline` 必须与意图一致 |
+| `manifest.path` | 否 | 已填写的**候选记录**清单；模板/占位记录会被拒绝 |
+
+**检查顺序**：`compose.files` / `compose.expected_volumes` 的类型错误**不会**提前 `return`。
+检查器会继续跑完所有还能做的检查（项目/服务白名单、收集到的字符串条目、卷集合、源码挂载）并汇总报告。
 
 ## 检查项与失败码
 
@@ -40,13 +47,15 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
   上下文自带的 `.dockerignore` 若排除了上述任一条目即失败——这正是
   `deploy/jindan-v1/OPERATIONS.txt` 要求的"必须包含已构建的 `public/site/`，且不得被 `.dockerignore` 排除"。
   注意：候选仓库根目录的 `.dockerignore` 本身就排除 `public/site/`，因此**仓库检出不能直接当增量构建上下文**。
-- `build_context_provenance_unverified` / `build_context_revision_mismatch` / `build_context_revision_unreadable`：
-  上下文必须能离线证明它就是该源码版本：要么带 `.codex-source-revision.json` 且其 `commit` 等于
-  `source_commit`，要么是 HEAD 等于 `source_commit` 的 git 检出。声明了别的提交（例如宿主
-  `/opt/crypto-project` 现存副本声明的 `76a11693c24544e20fff3ce5ec4b5963db1e8cd9`）一律失败，
-  诊断里同时给出两个 SHA。
-- `dependency_lock_missing` / `dependency_lock_sha256_invalid` / `dependency_lock_sha256_mismatch`，
-  `override_missing` / `override_sha256_invalid` / `override_sha256_mismatch`。
+- 哈希文件包含性：`dependency_lock_*` / `override_*`（`_missing`、`_sha256_invalid`、`_sha256_mismatch`），
+  以及**符号链接逃逸**：
+  - `{label}_symlink_forbidden`：被哈希文件本身是符号链接 → 拒绝（即使哈希匹配）。
+  - `{label}_outside_build_context`：`resolve()` 后不在 `build_context.resolve()` 之内 → 拒绝
+    （父目录 symlink、`..` 相对逃逸、绝对外部路径都覆盖）。**拒绝发生在读文件之前**，不会读到上下文之外。
+- compose 声明严格性：
+  - `compose_files_not_a_list` / `compose_files_empty` / `compose_files_entry_not_string`；
+  - `compose_expected_volumes_missing` / `compose_expected_volumes_not_a_list` /
+    `compose_expected_volumes_empty` / `compose_expected_volumes_entry_not_string`。
 - `compose_project_not_allowed` / `compose_service_not_allowed` / `compose_file_forbidden` /
   `compose_collector_service_declared`：发布操作只限 compose 项目 `crypto-project` 的 `crypto-project` 服务；
   collector `jindan-v1` 是独立项目，其 `deploy/jindan-v1/compose.yml` 与 `jindan-collector` 服务一律拒绝。
@@ -56,8 +65,118 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 - `baseline_missing` / `baseline_field_invalid` / `baseline_mismatch`：预期基线必须至少声明一项；
   观测值与预期值不一致即停止（现行基线漂移）。
 - `candidate_image_id_invalid` / `candidate_equals_baseline`。
-- `manifest_missing` / `manifest_unreadable` / `manifest_source_mismatch` / `manifest_baseline_mismatch`。
+- 清单证据状态：`manifest_missing` / `manifest_unreadable` / `manifest_source_mismatch` /
+  `manifest_baseline_mismatch` / `manifest_record_status_missing` / `manifest_template_not_evidence` /
+  `manifest_required_field_null`（见"清单状态"）。
 - `missing_field` / `field_invalid` / `schema_version_unsupported` / `intent_invalid` / `repo_root_missing`。
+
+## provenance 两种契约（自填声明不再单独过关）
+
+`build_context.provenance.kind` 必填，只有两种：
+
+### `git_checkout`
+
+1. 上下文必须在 git 工作树内（否则 `build_context_provenance_unverified`）。
+2. `git rev-parse HEAD` 必须等于 `source_commit`（否则 `build_context_revision_mismatch`）。
+3. `git status --porcelain -uall` 必须为空，**除了**：
+   - 落在 `provenance.generated` 声明前缀下的生成产物；
+   - 列在 `provenance.declared_files` 里并逐项核对 sha256 的未跟踪输入。
+   其余任何 staged / unstaged / 未跟踪路径 → `build_context_dirty`（同时列出生效路径）。
+4. **实际内容比对**：对每个"内容已核验路径"（该 mode 的必需入口 + `dependency_lock.path` +
+   `override.path` + `compose.files` 条目，排除生成产物），把上下文里的实际字节与
+   `git show <source_commit>:<path>` 的 blob 逐字节比较：
+   - 路径不在 `source_commit` 树里 → `build_context_undeclared_input`；
+   - 字节不同 → `build_context_content_mismatch`；
+   - 读不到 → `build_context_content_unreadable`。
+5. `declared_files` 逐项核对 sha256，不符 → `build_context_declared_file_mismatch`。
+
+`git status` 使用 `--no-optional-locks`，保证检查器**不写**索引文件（只读）。
+
+### `export_directory`
+
+上下文不是 git 检出时，`.codex-source-revision.json` 的 `commit` 声明**不能单独过关**。
+必须提供 `provenance.content_manifest.path`，指向上下文内的一个 JSON 内容清单：
+
+```json
+{"source_commit": "<40 hex>", "files": {"app.py": "<sha256>", "...": "..."}}
+```
+
+- 清单本身也走符号链接包含性检查（`build_context_content_manifest_symlink_forbidden` /
+  `_missing` / `_outside_build_context` / `_unreadable`）。
+- `source_commit` 必须等于意图（否则 `build_context_content_manifest_source_mismatch`）。
+- `files` 必须是非空 `path -> 64 位 sha256` 映射（否则 `build_context_content_manifest_invalid`）。
+- 必须覆盖每个内容已核验路径（否则 `build_context_content_manifest_incomplete`，列出缺失项）。
+- 逐项核对实际文件哈希，不符或文件不存在 → `build_context_content_manifest_mismatch`。
+
+`.codex-source-revision.json` 仍然会被交叉核对（声明不符 → `build_context_revision_mismatch`），
+但它**只是声明，不是内容证明**。
+
+### 未跟踪 / 生成产物策略
+
+- **构建输入里的未跟踪文件必须被声明并校验哈希**（`declared_files`），或者被声明为生成产物（`generated`）。
+- **不得**把"只检查了 HEAD"说成"全部构建输入已验证"。报告输出把
+  `content-verified paths` 与 `generated/excluded paths (NOT content-verified)` 分成两行。
+- **preflight 通过 ≠ 构建输入全部已验证**：生成产物路径的字节默认不在已验证范围内。
+
+## 生成产物契约（`public/site` 等 ignored 构建产物）
+
+`public/site/` 是 `.gitignore` 排出的构建产物；**Git 干净 ≠ 整个构建上下文纯净**。
+允许清单用 `provenance.generated` 声明，每项：
+
+```json
+{"path": "public/site", "policy": "hashed", "files": {"index.html": "<sha256>", "...": "..."}}
+{"path": "sites/lianqi/dist", "policy": "rebuilt_from_verified_source",
+ "build_command": "pnpm run build:vps", "unverified": "every byte under sites/lianqi/dist"}
+```
+
+- `path` 必须是非空字符串；`policy` 必须是 `hashed` 或 `rebuilt_from_verified_source`；否则
+  `build_context_generated_invalid`。路径存在但不是目录同样失败。
+- `policy: hashed`：`files` 必须是非空 `path -> 64 位 sha256`。
+  产物目录里**每个文件都必须被声明**（多出未声明文件 → `build_context_generated_undeclared_file`；
+  声明了但不存在 → `build_context_generated_missing_file`；哈希不符 → `build_context_generated_sha256_mismatch`）。
+  产物内容变化而未更新声明 → 必然失败。
+- `policy: rebuilt_from_verified_source`：必须同时给出非空 `build_command` 与非空 `unverified`
+  （写清**哪些字节未验证**）。该路径进入 `generated/excluded paths`，**不**进入 `content-verified paths`。
+- **声明了但不存在的生成产物不导致失败**（例如 `full` 模式下 `sites/lianqi/dist` 没构建）。
+- 不要求操作者先删除产物；也不删除任何现有产物或证据。
+
+## 清单状态（模板 vs 可用候选记录）
+
+`manifest.path` 指向的清单只有是**已观测的候选记录**时才能当证据：
+
+- `record_status` 必须存在且非空（否则 `manifest_record_status_missing`）。
+- `record_status` 为 `TEMPLATE_UNFILLED` / `TEMPLATE` / `PLACEHOLDER` → `manifest_template_not_evidence`。
+- 顶层证据字段为 `null`/空 → `manifest_required_field_null`，并**列出字段名**：
+  `source_commit`、`image_id`、`image_created`、`code_fingerprint`、`dependency_lock_path`、
+  `dependency_lock_sha256`、`compose_project`、`compose_service`、`compose_config_hash`、
+  `override_path`、`override_sha256`。
+- **不要**为了模板里未知的历史字段补造数据；历史记录保留在 `history`，不参与 `--intent` 校验。
+- 仓库自带的 `deploy/release-manifest.template.json` 保持 `record_status: TEMPLATE_UNFILLED` 且上述字段全为 `null`，
+  因此它**自身不能作为证据**（有测试固定这一点）。
+
+## 通过不等于授权
+
+报告在成功与失败两种情况下都会输出：
+
+```
+content-verified paths: [...]
+generated/excluded paths (NOT content-verified): [...]
+NOTE: a passing preflight is not release authorization; deploy_vps.sh has no built-in gate,
+      so the release gate is still procedural and remains a release blocker.
+```
+
+**preflight 通过不是发布授权**；`deploy_vps.sh` 目前**没有内置闸门**，仍是流程性门禁与发布阻断项。
+
+## 候选仓 push 已禁用（残余边界）
+
+候选克隆体（及其工作区共享的 `.git`）唯一 remote 是 `backup`，其 `url` 直接指向真实备份裸库。
+本轮已设置哨兵 `remote.backup.pushurl = disabled://no-push-allowed`：
+
+- 任何经该 remote 的 push 会以"协议不支持/无法访问"失败；**原 `url` 与 `remote.backup.fetch` 未改**，fetch 仍只读。
+- 没有其他可写 remote；未新增 remote。
+- 验证方式是读回配置（`git config --get remote.backup.pushurl`、`git remote -v`、
+  `git config --list` 前后 diff 只多出一行），**没有实际 push 来测试**。
+- **残余边界**：直接 `git push <路径>`（不经过 remote 名）**无法**由配置阻止；这只降低误推风险，不是安全边界。
 
 compose 合并是**保守的离线合并**（按 `compose.files` 顺序覆盖同名标量键、收集卷并集）。
 权威合并是 `docker compose config`，本工具不执行它，因为本轮不允许调用 Docker。
@@ -118,3 +237,19 @@ compose 项目/服务/文件与 config hash、override 路径与 SHA-256、配�
   全镜像逐文件哈希与 `public/site` 构建产物来源仍**未验证**，需要独立的镜像哈希清单。
 - 前置检查不验证完整构建来源（构建上下文来源、构建主机、构建日志、是否使用过 build args 均不可取得）。
 - 前置检查不验证状态文件的一致性；见 `docs/STATE_CONSISTENCY_BOUNDARIES.md`。
+
+## 清理与归档（本轮不清理、不删除）
+
+- 本轮**没有**清理或删除任何候选、克隆体、证据或旧 SHA 记录；`verification/` 下的旧 SHA 证据
+  （`A4-pr4-exclusion-at-final.txt`、`FINAL-freeze.txt`、`G-final-*` 等）全部保留为历史。
+- 候选工作区是 linked worktree，其对象库在
+  `/Users/meta-lin/Documents/crypto-monitor-candidate-20261205/.git`。
+  **不得**对该目录或任何候选克隆体执行 `rm -rf`：删掉对象库会直接破坏工作区。
+  `orca repo hide` 只是隐藏，不是删除登记。
+- 如需归档，安全流程是：
+  1. 先把冻结分支导出：`git bundle create`（或 `git clone --no-local`）；
+  2. 在隔离副本上验证可恢复（refs / 完整 SHA / `git fsck`）；
+  3. 保存全部证据（`verification/`、报告、日志）；
+  4. 由主人批准后，按 Orca 流程移除 worktree；
+  5. 最后才处理独立的克隆体目录。
+- 在上述步骤完成并经主人批准之前，**不做任何删除**。
