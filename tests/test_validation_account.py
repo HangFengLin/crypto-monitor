@@ -276,13 +276,13 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             self.assertAlmostEqual(metrics["account_total_return"], 0.09582518653700278)
             self.assertAlmostEqual(metrics["account_max_drawdown"], 0.0)
             self.assertTrue(metrics["account_verified"])
-            self.assertEqual(
-                symbols.to_dict("records"),
-                [
-                    {"symbol": "A", "total_trades": 50, "expectancy": 0.04792994409118178},
-                    {"symbol": "B", "total_trades": 50, "expectancy": 0.04792994409118178},
-                ],
-            )
+            rows = symbols.to_dict("records")
+            # Float summation of per-trade returns is not bit-stable across Python
+            # builds/platforms; the frozen artifacts above lock data/events/equity.
+            self.assertEqual([(row["symbol"], row["total_trades"]) for row in rows],
+                             [("A", 50), ("B", 50)])
+            for row in rows:
+                self.assertAlmostEqual(row["expectancy"], 0.04792994409118178, places=12)
 
     def test_engine_never_signals_below_one_hundred_ready_bars(self):
         engine = ProjectSignalEngine(DEFAULT_CONFIG)
