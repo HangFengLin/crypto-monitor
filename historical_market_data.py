@@ -29,6 +29,7 @@ from data_client import (
 BINANCE_DATA_BASE = "https://data.binance.vision/data/futures/um"
 BINANCE_FUTURES_BASE = "https://fapi.binance.com"
 OKX_FUNDING_HISTORY_PATH = "/api/v5/public/funding-rate-history"
+OKX_ARCHIVE_QUERY_CHUNK_MONTHS = 3
 OKX_HISTORY_MARK_PRICE_CANDLES_PATH = "/api/v5/market/history-mark-price-candles"
 OKX_HISTORICAL_DOWNLOAD_LINK = "/priapi/v5/broker/public/trade-data/download-link"
 OKX_MARK_PRICE_CANDLE_SOURCE = "okx_history_mark_price_candles"
@@ -543,7 +544,14 @@ def fetch_okx_funding_archives(
     end: date | datetime | str | pd.Timestamp,
     cache_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """Download OKX's official monthly funding-rate archives by calendar year."""
+    """Download OKX's official monthly funding-rate archives in bounded queries.
+
+    The download center rejects ranges longer than six months, and a monthly
+    archive is only returned when its month start falls inside the requested
+    range. Query month-aligned groups (``OKX_ARCHIVE_QUERY_CHUNK_MONTHS``) so a
+    window longer than that is fetched in chunks while every month in the
+    window is still requested exactly once and boundary months are not dropped.
+    """
     start_ts = pd.Timestamp(start)
     end_ts = pd.Timestamp(end)
     start_ts = start_ts.tz_localize("UTC") if start_ts.tzinfo is None else start_ts.tz_convert("UTC")
@@ -552,12 +560,17 @@ def fetch_okx_funding_archives(
     inst_family = inst_id.removesuffix("-SWAP")
     rows: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    for year in range(start_ts.year, end_ts.year + 1):
-        year_start = pd.Timestamp(year=year, month=1, day=1, tz="UTC")
-        year_end = pd.Timestamp(year=year, month=12, day=31, tz="UTC")
-        query_start = max(start_ts.normalize(), year_start)
-        query_end = min(end_ts - pd.Timedelta(milliseconds=1), year_end)
-        if query_end < query_start:
+    month_starts: list[pd.Timestamp] = []
+    cursor = pd.Timestamp(year=start_ts.year, month=start_ts.month, day=1, tz="UTC")
+    last_month = pd.Timestamp(year=end_ts.year, month=end_ts.month, day=1, tz="UTC")
+    while cursor <= last_month:
+        month_starts.append(cursor)
+        cursor += pd.DateOffset(months=1)
+    for index in range(0, len(month_starts), OKX_ARCHIVE_QUERY_CHUNK_MONTHS):
+        next_index = index + OKX_ARCHIVE_QUERY_CHUNK_MONTHS
+        query_start = month_starts[index]
+        query_end = min(end_ts, month_starts[next_index] if next_index < len(month_starts) else end_ts)
+        if query_end <= query_start:
             continue
         payload = {
             "module": "3",
@@ -566,7 +579,7 @@ def fetch_okx_funding_archives(
             "dateQuery": {
                 "dateAggrType": "monthly",
                 "begin": str(utc_millis(query_start)),
-                "end": str(utc_millis(query_end)),
+                "end": str(utc_millis(query_end) - 1),
             },
         }
         response = _post_json_url(f"{OKX_BASE_URL}{OKX_HISTORICAL_DOWNLOAD_LINK}", payload)
