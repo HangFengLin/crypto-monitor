@@ -6,7 +6,7 @@
 ## 机器
 
 - Apple M5，10 核（4P+6E），16 GB 内存
-- 研究根：`New project`（`runtime/backtest-data` 约 1.7 GB）
+- 研究根：`New project`；缓存体量以本机 `du -sh runtime/backtest-data` 为准（2026-12 实测约 2.7 GB）
 - 跑前检查：可用内存建议 > 6 GB；磁盘可用 > 30 GB；**不要与第二次全池 validation 并行**
 
 ## 正式全池推荐参数
