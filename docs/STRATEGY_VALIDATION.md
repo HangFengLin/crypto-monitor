@@ -40,6 +40,20 @@ python3 strategy_validation.py \
 资金规模、风险比例、并发持仓、名义手续费和滑点需要事先确定；示例数值不能代替真实
 经济与风险验收协议。正式账户只接受 `linear_usdm_v1` 与 `entry_bar_is_first`。
 
+## 资金费取证入口
+
+资金费证据由独立的只读取证器生成，不属于本程序的运行流程：
+
+- Binance：`research_funding_data.collect_funding(symbol, start, end)`（公开 `/fapi/v1/fundingRate`，原生带 `markPrice`）。
+- OKX：`research_funding_data.collect_okx_funding(symbol, inst_id, start, end, ...)`。OKX 官方归档没有
+  mark price，结算 mark price 由公开只读接口 `/api/v5/market/history-mark-price-candles` 在结算整点的
+  K 线 `open` 重建（`mark_price_field="open_at_settlement"`），不是资金费接口原生 `markPrice` 字段；
+  `symbol` 与 `inst_id` 都必须取自冻结快照，取值规则与缺口语义见
+  [ACCOUNT_VALIDATION_CONTRACT.md](ACCOUNT_VALIDATION_CONTRACT.md#okx-资金费证据的生成方式)。
+
+取证产物（证据 JSON、缓存归档、冒烟日志）**不进 Git**；`experiments/` 目录下的
+`account_contract.json` 数值与正式晋级回测未获授权，取证器本身不写合同、不生成 `experiments/`。
+
 默认研究区间为最近完整 UTC 日之前两年、市值前 100 的 Binance USD-M 永续，并把同一
 快照中排名最高的 20 个 OKX SWAP 留作晋级复核。先冻结品种池，并为池内全部品种准备
 账户合同的资金费 SHA 绑定，再运行：
