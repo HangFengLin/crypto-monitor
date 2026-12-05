@@ -144,6 +144,13 @@ python3 strategy_validation.py \
 - 候选集合预先声明，不在训练窗内继续拟合参数；240 天训练窗和 60 天验证窗边界
   会写入产物，验证期只检验预声明候选。
 
+## 本地 experiments 输入（不入库）
+
+正式验证的 `experiments/` 输入包（universe 快照、`account_contract.json`、`funding_evidence/**`）只留在
+运行机器上：仓库 `.gitignore` 忽略 `experiments/**`，仅放行薄 `experiments/README.md` 模板与 `.gitkeep`。
+证据的可信身份是合同内逐品种 `path + sha256` 绑定与快照/合同字节 sha256；不把证据大文件提交进公开仓，
+重生成时另走新窗口/新合同并保留审计记录。本目录不是可发布证据，正式晋级与部署仍须单独授权。
+
 ## 候选覆盖文件
 
 额外候选只能写在独立 YAML 中，且顶层只能包含 `strategy`。每个候选仍应只改变一个
