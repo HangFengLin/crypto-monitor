@@ -64,14 +64,15 @@ def bar(index, *, signal=True):
     return row
 
 
-def write_funding(directory, symbol, *, start, end, record_times, complete=True, gaps=()):
+def write_funding(directory, symbol, *, start, end, record_times, complete=True, gaps=(), exchange="binance"):
     records = [dict(time=time, rate=0.0, mark_price=100.0) for time in sorted(record_times)]
     payload = dict(
         symbol=symbol,
-        exchange="binance",
+        exchange=exchange,
         market="linear_perpetual",
         synthetic=True,
-        source="Binance /fapi/v1/fundingRate",
+        source=("Binance /fapi/v1/fundingRate" if exchange == "binance"
+                else "OKX /api/v5/market/history-funding-rate"),
         start=start,
         end=end,
         complete=complete,
@@ -88,10 +89,14 @@ def write_funding(directory, symbol, *, start, end, record_times, complete=True,
     return path, payload
 
 
-def write_contract(directory, funding_paths):
+def write_contract(directory, funding_paths, okx_funding_paths=None):
     funding = {
         symbol: dict(path=str(path), sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest())
         for symbol, path in funding_paths.items()
+    }
+    okx_funding = {
+        symbol: dict(path=str(path), sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest())
+        for symbol, path in (okx_funding_paths or {}).items()
     }
     contract = dict(
         schema_version=1,
@@ -110,7 +115,7 @@ def write_contract(directory, funding_paths):
             stop_mode="structure_atr",
             return_model="linear_usdm_v1",
         ),
-        funding_evidence={"binance": funding},
+        funding_evidence={"binance": funding, "okx": okx_funding},
     )
     path = Path(directory) / "contract.json"
     path.write_text(json.dumps(contract))
@@ -438,6 +443,125 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
 
             hashes = json.loads((report.parent / "artifact_hashes.json").read_text())
             self.assertIn("scoring_coverage.csv", hashes)
+
+
+    def test_final_test_and_okx_windows_record_scoring_coverage(self):
+        """The held-out Binance test window and the OKX final replay both appear."""
+        with tempfile.TemporaryDirectory() as directory:
+            window_bars = 160
+            first_bar = T0 + 60 * STEP
+            end = START + pd.Timedelta(minutes=15 * window_bars)
+            end_ms = int(end.timestamp() * 1000)
+            binance = {"A": [bar(index) for index in range(-5, window_bars)]}
+            okx = {"OK": [bar(index) for index in range(60, window_bars)]}
+            bpath = {
+                "A": write_funding(
+                    directory, "A", start=T0 - 10 * STEP, end=end_ms + 10 * STEP,
+                    record_times=(T0 - 10 * STEP, T0 + 3 * STEP),
+                )[0]
+            }
+            opath = {
+                "OK": write_funding(
+                    directory, "OK", exchange="okx", start=T0, end=end_ms + 10 * STEP,
+                    record_times=(first_bar + 10 * STEP,),
+                )[0]
+            }
+            contract = write_contract(directory, bpath, okx_funding_paths=opath)
+            args = account_args(contract)
+            args.__dict__.update(
+                start=str(START),
+                end=str(end),
+                smoke=False,
+                skip_okx=False,
+                reports_dir=str(Path(directory) / "reports"),
+                cache_dir=str(Path(directory) / "cache"),
+                min_quote_volume=1,
+                candidate_overrides=None,
+                min_group_trades=30,
+                data_workers=1,
+                data_executor="thread",
+            )
+            snapshot = {
+                "binance": [{"symbol": "A"}],
+                "okx": [{"symbol": "OK", "okx_inst_id": "OK-USDT-SWAP"}],
+            }
+            comparison = pd.DataFrame([{
+                "candidate": "cand", "family": "family", "delta": 0.0,
+                "validation_gate": True, "q_value": 0.01,
+            }])
+
+            def frozen_snapshot(_args, output, _minimum):
+                validation.write_json(output / "universe_snapshot.json", snapshot)
+                return snapshot
+
+            def prepare(venue, *_args):
+                data = binance if venue == "binance" else okx
+                rows = [
+                    dict(
+                        exchange=venue,
+                        symbol=symbol,
+                        bars=len(bars),
+                        expected_bars=len(bars),
+                        missing_bars=0,
+                        kline_coverage=1.0,
+                        funding_coverage=1.0,
+                        oi_coverage=1.0,
+                        funding_rows=1,
+                        oi_rows=0,
+                    )
+                    for symbol, bars in data.items()
+                ]
+                return data, rows
+
+            windows = [{
+                "fold": "fold_1",
+                "train_start": START,
+                "train_end": START,
+                "validation_start": START,
+                "validation_end": START + pd.Timedelta(minutes=15 * 140),
+            }]
+            with (
+                patch("strategy_validation.load_or_build_snapshot", side_effect=frozen_snapshot),
+                patch("strategy_validation.prepare_snapshot_datasets", side_effect=prepare),
+                patch(
+                    "strategy_validation.load_candidates",
+                    return_value=[
+                        dict(name="baseline", family="baseline", overrides={}),
+                        dict(name="cand", family="family", overrides={}),
+                    ],
+                ),
+                patch("strategy_validation.compare_candidates", return_value=comparison),
+                patch("strategy_validation.walk_forward_windows",
+                      return_value=(windows, START + pd.Timedelta(minutes=15 * 140))),
+                patch("strategy_validation.default_window", return_value=(START, end)),
+                patch("strategy_validation.passes_final_candidate_gates", return_value=True),
+                patch("strategy_validation.account_evidence_valid", return_value=True),
+                patch("strategy_validation.render_chart", return_value=[]),
+                patch("validation_account.ProjectSignalEngine", FixtureDetector),
+            ):
+                report = validation.run_validation(args)
+
+            scoring = pd.read_csv(report.parent / "scoring_coverage.csv")
+            self.assertEqual(list(scoring.columns), validation.SCORING_COVERAGE_COLUMNS)
+            okx_rows = scoring[scoring["exchange"] == "okx"]
+            self.assertEqual(set(okx_rows["fold"]), {"final_test"})
+            self.assertTrue(len(okx_rows), "the OKX final replay must be in the scoring audit")
+            late = okx_rows.set_index("symbol").loc["OK"]
+            test_start_ms = int((START + pd.Timedelta(minutes=15 * 140)).timestamp() * 1000)
+            # The held-out window starts after this listing, so scoring starts at
+            # the later of the two boundaries.
+            self.assertEqual(int(late["scoring_start"]), max(first_bar, test_start_ms))
+            self.assertEqual(int(late["scoring_end"]), end_ms)
+            self.assertEqual(int(late["scoring_missing_bars"]), 0)
+            self.assertEqual(int(late["scoring_bars"]), int(late["scoring_expected_bars"]))
+            self.assertEqual(late["coverage_semantics"], COVERAGE_SEMANTICS)
+
+            binance_test = scoring[(scoring["exchange"] == "binance") & (scoring["fold"] == "final_test")]
+            self.assertEqual(set(binance_test["symbol"]), {"A"})
+            self.assertTrue((scoring["scoring_missing_bars"] == 0).all())
+
+            manifest = json.loads((report.parent / "manifest.json").read_text())
+            self.assertEqual(manifest["coverage_semantics"], "per_symbol_listing_first_bar")
 
 
 if __name__ == "__main__":

@@ -1175,9 +1175,23 @@ def run_validation(args: argparse.Namespace) -> Path:
     test_summary: dict[str, Any] = {"status": "smoke_only" if args.smoke else "baseline_retained", "selected_candidate": selected_name}
     final_test_trades: list[SignalTrade] = []
     okx_symbols_evaluated = len(okx_datasets)
+    final_scoring: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _record_final_scoring(rows: list[dict[str, Any]], fold: str) -> None:
+        for row in rows:
+            item = {**row, "fold": fold}
+            key = (str(item["exchange"]), str(item["symbol"]), fold)
+            previous = final_scoring.get(key)
+            if previous is not None and previous != item:
+                raise ValueError(f"inconsistent per-symbol scoring coverage across final runs: {key}")
+            final_scoring[key] = item
+
     if selected_name:
         selected = next(candidate for candidate in candidates if candidate["name"] == selected_name)
-        baseline_test, _baseline_symbols, baseline_metrics = run_window(datasets, DEFAULT_CONFIG, test_start, end, args)
+        test_scoring_rows: list[dict[str, Any]] = []
+        baseline_test, _baseline_symbols, baseline_metrics = run_window(
+            datasets, DEFAULT_CONFIG, test_start, end, args, scoring_rows=test_scoring_rows)
+        _record_final_scoring(test_scoring_rows, "final_test")
         candidate_test, candidate_symbols, candidate_metrics = run_window(datasets, config_with_overrides(selected["overrides"]), test_start, end, args)
         _double_trades, _double_symbols, double_metrics = run_window(
             datasets, config_with_overrides(selected["overrides"]), test_start, end, args,
@@ -1185,7 +1199,11 @@ def run_validation(args: argparse.Namespace) -> Path:
         okx_delta_ok = False
         okx_metrics: dict[str, Any] = {"skipped": True} if args.skip_okx else {}
         if not args.skip_okx:
-            okx_baseline, _a, okx_baseline_metrics = run_window(okx_datasets, DEFAULT_CONFIG, test_start, end, args, exchange="okx")
+            okx_scoring_rows: list[dict[str, Any]] = []
+            okx_baseline, _a, okx_baseline_metrics = run_window(
+                okx_datasets, DEFAULT_CONFIG, test_start, end, args, exchange="okx",
+                scoring_rows=okx_scoring_rows)
+            _record_final_scoring(okx_scoring_rows, "final_test")
             okx_candidate, _b, okx_candidate_metrics = run_window(okx_datasets, config_with_overrides(selected["overrides"]), test_start, end, args, exchange="okx")
             okx_metrics = {"baseline": okx_baseline_metrics, "candidate": okx_candidate_metrics}
             okx_delta_ok = (account_evidence_valid(okx_baseline_metrics) and account_evidence_valid(okx_candidate_metrics)
@@ -1227,6 +1245,17 @@ def run_validation(args: argparse.Namespace) -> Path:
     coverage_frame.to_csv(output_dir / "data_coverage.csv", index=False)
     # Independent per-symbol scoring evidence; data_coverage.csv keeps its
     # global diagnostic columns (which include pre-listing intervals).
+    if final_scoring:
+        merged_scoring = {
+            (str(row["exchange"]), str(row["symbol"]), str(row["fold"])): row
+            for row in scoring_rows
+        }
+        for key, row in final_scoring.items():
+            previous = merged_scoring.get(key)
+            if previous is not None and previous != row:
+                raise ValueError(f"inconsistent per-symbol scoring coverage across windows: {key}")
+            merged_scoring[key] = row
+        scoring_rows = list(merged_scoring.values())
     pd.DataFrame(scoring_rows, columns=SCORING_COVERAGE_COLUMNS).to_csv(
         output_dir / "scoring_coverage.csv", index=False
     )
