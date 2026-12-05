@@ -50,3 +50,8 @@ backups/
 output/
 tmp/
 public/site/
+
+# Local formal-validation inputs (sha-audited; evidence blobs stay on the machine)
+experiments/**
+!experiments/README.md
+!experiments/.gitkeep
