@@ -62,6 +62,34 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 compose 合并是**保守的离线合并**（按 `compose.files` 顺序覆盖同名标量键、收集卷并集）。
 权威合并是 `docker compose config`，本工具不执行它，因为本轮不允许调用 Docker。
 
+## 证据边界（采用监工 v2，措辞以此为准）
+
+证据来源：`/Users/meta-lin/.orca/bots/bot-2/reports/crypto-monitor-20261205/verification-report-20261205-v2.md`
+（188 行，sha256 `365b35916db7545e381660113525bebd4d5adf829c0a8d1ce5d988ec735383d9`）。
+v1 报告 `verification-report-20261205.md` 仅保留为历史对照，本文件与清单模板**不采用** v1 的
+"整镜像等同"与"重启随 tag 换版"表述。
+
+**已比对（唯一可用的对应关系证据）**：镜像**标签声明**的 `revision=c47a242…`（标签声明，非内容证明）；
+容器 `/app` **根目录 50 个 `.py`**；**抽查的 14 个非 `.py`**；`/api/health` 的
+`code_fingerprint=710415e47faec72b`（其 12 个输入文件都在上述范围内）。
+
+**未比对 / 未验证**：`tests/`、`scripts/`、`sites/` 源码、`jindan_live/`、`locks/validation-*`、
+`public/site` 构建产物（构建产物无法与 git 字节比对，仅有 `index.html` mtime 2026-11-18 13:01 UTC）；
+构建上下文来源、构建主机、构建日志不可取得；`docker history` 未显示 ARG **只记为"不可取得"**，
+**不作为"没有使用过 build args"的证明**。
+
+因此：
+
+- **不得写**"整个镜像 = c47a242""全量逐文件一致""运行镜像内容完全等于 c47a242"。
+- **不得**用抽样结果推出全量结论；证据不足就写"未验证"。
+- 可变标签：容器**已绑定镜像 ID**（`ImageID=sha256:1ef575f4…`），`restart: unless-stopped` 与宿主重启
+  **不会**因标签改指向而换镜像；风险只发生在**重建 / 重新 create / `compose up` 重新解析标签**时。
+  **不得**写"标签被复指已导致静默换版（已发生一次）"，也不得把它写成已发生的事实。
+  标签名含日期 `20261029` 与镜像 `Created 2026-11-18` 不符，**只能说明名称不能作为版本依据**。
+- `RepoDigests` 为空**不是**本地镜像损坏的证明；image ID + 离线产物可作为恢复标识。
+- 宿主 `/opt/crypto-project` 源副本 `.codex-source-revision.json` 仍 `76a1169…`，本轮不更新；
+  前置检查必须拒绝把它当作已核验增量上下文（`build_context_revision_mismatch`）。
+
 ## 发布清单模板
 
 `deploy/release-manifest.template.json` 是可审查发布清单模板，字段包括：源码完整 SHA 与 tree、
@@ -76,6 +104,8 @@ compose 项目/服务/文件与 config hash、override 路径与 SHA-256、配�
 3. 旧记录保留在 `history`，不覆盖、不改写、不补填。模板里已保留一条 2026-12-05 只读观测到的历史记录，
    它描述的是当时线上运行的版本，**不是**本候选，也**不是**本轮任何部署的结果。
 4. 镜像固定方式：记录 **镜像 ID** 与**不可复用标签**；`RepoDigests` 为空要如实记为缺失。
+5. `verified_scope` 只写**实际比对过**的内容；抽样或标签声明**不得**推出全镜像结论。
+   标签声明的 revision 必须注明"标签声明，非内容证明"。
 
 ## 当前限制（必须如实记录，不得当作已解决）
 
@@ -84,5 +114,7 @@ compose 项目/服务/文件与 config hash、override 路径与 SHA-256、配�
   `tests/test_deploy_overlay.py` 已验证的失败关闭语义。因此**在候选内，前置检查是流程性门禁**：
   任何发布前必须先运行 `scripts/release_preflight.py` 并把报告附在发布记录里。
   把闸门内置进部署脚本属于后续改动，需要单独批准与回归。
-- 前置检查不验证镜像内容与源码的逐文件对应关系；那需要独立的镜像哈希清单。
+- 前置检查**不**验证镜像内容与源码的对应关系。已比对范围只有上面"证据边界"列出的四项；
+  全镜像逐文件哈希与 `public/site` 构建产物来源仍**未验证**，需要独立的镜像哈希清单。
+- 前置检查不验证完整构建来源（构建上下文来源、构建主机、构建日志、是否使用过 build args 均不可取得）。
 - 前置检查不验证状态文件的一致性；见 `docs/STATE_CONSISTENCY_BOUNDARIES.md`。
