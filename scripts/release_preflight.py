@@ -96,6 +96,7 @@ class PreflightReport:
     checks: list[str] = field(default_factory=list)
     verified_paths: list[str] = field(default_factory=list)
     generated_paths: list[str] = field(default_factory=list)
+    verified_against: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -105,8 +106,11 @@ class PreflightReport:
         self.failures.append(Failure(code=code, message=message))
 
     def _scope_lines(self) -> list[str]:
-        lines = [f"  content-verified paths: {sorted(set(self.verified_paths))}"]
+        against = self.verified_against or "no verified source commit"
+        lines = [f"  content-verified paths (byte-compared with {against}): {sorted(set(self.verified_paths))}"]
         lines.append(f"  generated/excluded paths (NOT content-verified): {sorted(set(self.generated_paths))}")
+        lines.append("  NOTE: the compared set is not a proof that every build input is verified;")
+        lines.append("        generated/excluded paths are outside the compared set.")
         lines.append("  NOTE: a passing preflight is not release authorization; deploy_vps.sh has no built-in gate,")
         lines.append("        so the release gate is still procedural and remains a release blocker.")
         return lines
@@ -431,6 +435,7 @@ def _check_git_checkout(context: Path, repo_root: Path, source_commit: str, inpu
                     f"build context {context} is a git checkout at {head!r} but the release intent requires "
                     f"{source_commit!r}")
         return
+    report.verified_against = source_commit
     # --no-optional-locks keeps the check read-only: git must not refresh the index.
     result = subprocess.run(["git", "--no-optional-locks", "-C", str(context), "status", "--porcelain", "-uall"],
                            capture_output=True, text=True)
@@ -476,7 +481,15 @@ def _check_git_checkout(context: Path, repo_root: Path, source_commit: str, inpu
 
 
 def _check_export_directory(context: Path, provenance: dict[str, Any], source_commit: str,
-                            inputs: list[str], report: PreflightReport) -> None:
+                            repo_root: Path, inputs: list[str], report: PreflightReport) -> None:
+    """An export directory must prove itself against the source commit tree, not only against itself."""
+    code, resolved = _git(repo_root, "rev-parse", "--verify", f"{source_commit}^{{commit}}")
+    if code != 0 or resolved != source_commit:
+        report.fail("build_context_source_commit_unavailable",
+                    f"repo_root {repo_root} cannot verify source_commit {source_commit!r} as a commit object "
+                    f"(git rev-parse --verify returned {resolved!r}); an export directory must never fall back "
+                    "to a self-reported source")
+        return
     manifest = _require_object(provenance, "content_manifest",
                                "build_context.provenance.content_manifest", report)
     if manifest is None:
@@ -528,7 +541,21 @@ def _check_export_directory(context: Path, provenance: dict[str, Any], source_co
                         f"content manifest {path} declares {relative!r} sha256 {declared[relative]} but the "
                         f"build context has {digest}")
             continue
+        # Export self-consistency (manifest vs disk) is a different conclusion from the
+        # source-commit proof (disk vs git tree). Both are required.
+        code, blob = _git_bytes(repo_root, "show", f"{source_commit}:{relative}")
+        if code != 0:
+            report.fail("build_context_content_not_in_source_commit",
+                        f"export file {relative!r} is not present in source_commit {source_commit}; it cannot "
+                        "be proven to come from the candidate source")
+            continue
+        if blob != target.read_bytes():
+            report.fail("build_context_content_mismatch",
+                        f"export file {relative!r} in {context} differs from {source_commit}:{relative}; a "
+                        "self-consistent manifest cannot prove a tampered file")
+            continue
         report.verified_paths.append(relative)
+    report.verified_against = source_commit
 
 
 def _check_provenance(intent: dict[str, Any], context: Path | None, repo_root: Path,
@@ -569,7 +596,7 @@ def _check_provenance(intent: dict[str, Any], context: Path | None, repo_root: P
     if kind == "git_checkout":
         _check_git_checkout(context, repo_root, source_commit, inputs, generated, declared_files, report)
     else:
-        _check_export_directory(context, provenance, source_commit, inputs, report)
+        _check_export_directory(context, provenance, source_commit, repo_root, inputs, report)
     report.checks.append(f"build context provenance verified as {kind}")
 
 

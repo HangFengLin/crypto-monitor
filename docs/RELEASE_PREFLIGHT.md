@@ -68,6 +68,9 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 - 清单证据状态：`manifest_missing` / `manifest_unreadable` / `manifest_source_mismatch` /
   `manifest_baseline_mismatch` / `manifest_record_status_missing` / `manifest_template_not_evidence` /
   `manifest_required_field_null`（见"清单状态"）。
+- export 的 source-commit 证明：`build_context_source_commit_unavailable`（`repo_root` 无法验证
+  `source_commit` 对象，**直接失败，不退回自报来源**）、`build_context_content_not_in_source_commit`
+  （声明文件不在该 commit 树里）、`build_context_content_mismatch`（字节与 `git show <commit>:<path>` 不同）。
 - `missing_field` / `field_invalid` / `schema_version_unsupported` / `intent_invalid` / `repo_root_missing`。
 
 ## provenance 两种契约（自填声明不再单独过关）
@@ -94,7 +97,18 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 
 ### `export_directory`
 
-上下文不是 git 检出时，`.codex-source-revision.json` 的 `commit` 声明**不能单独过关**。
+上下文不是 git 检出时，`.codex-source-revision.json` 的 `commit` 声明**不能单独过关**，
+**自填内容清单与磁盘自洽也不能单独过关**。必须同时满足两层证明：
+
+**第一层：`repo_root` 必须能验证完整 `source_commit` 对象**
+
+- `git -C <repo_root> rev-parse --verify <source_commit>^{commit}` 必须成功**且**返回的 40 位 SHA
+  等于声明值；否则 `build_context_source_commit_unavailable`，**直接失败**，
+  **禁止**退回"自报来源成功"。
+  这覆盖：`repo_root` 不是仓库、commit 不存在、对象取不到/损坏。
+
+**第二层：每个声明文件必须与 `source_commit` 树逐字节一致**
+
 必须提供 `provenance.content_manifest.path`，指向上下文内的一个 JSON 内容清单：
 
 ```json
@@ -107,15 +121,30 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 - `files` 必须是非空 `path -> 64 位 sha256` 映射（否则 `build_context_content_manifest_invalid`）。
 - 必须覆盖每个内容已核验路径（否则 `build_context_content_manifest_incomplete`，列出缺失项）。
 - 逐项核对实际文件哈希，不符或文件不存在 → `build_context_content_manifest_mismatch`。
+- **并且**对清单里**每个**声明文件做 source-commit 证明：
+  `git -C <repo_root> show <source_commit>:<path>` 的 blob 字节必须等于上下文实际文件字节。
+  - 该 path 不在 `source_commit` 树里 → `build_context_content_not_in_source_commit`；
+  - 字节不同 → `build_context_content_mismatch`。
+  因此**"改脏文件 + 把新哈希写进清单 + 自填同一 commit"必然失败**：
+  清单与磁盘自洽无法证明文件来自候选源码。
 
 `.codex-source-revision.json` 仍然会被交叉核对（声明不符 → `build_context_revision_mismatch`），
 但它**只是声明，不是内容证明**。
+
+### 两个不同结论的边界（不得混写）
+
+- **export 自洽**（清单 vs 磁盘）与 **source-commit 证明**（磁盘 vs `git show <commit>:<path>`）
+  是两个不同结论；只有两者都通过，路径才进入 `content-verified paths`。
+- **已比对范围 ≠ 全量构建证明**：报告输出写明"对哪个 commit 比对了哪些文件"，
+  并明确"the compared set is not a proof that every build input is verified"。
+- **`generated/excluded` 路径仍不在已验证范围**（上一轮已认可的实现与措辞，本轮未改）。
 
 ### 未跟踪 / 生成产物策略
 
 - **构建输入里的未跟踪文件必须被声明并校验哈希**（`declared_files`），或者被声明为生成产物（`generated`）。
 - **不得**把"只检查了 HEAD"说成"全部构建输入已验证"。报告输出把
-  `content-verified paths` 与 `generated/excluded paths (NOT content-verified)` 分成两行。
+  `content-verified paths (byte-compared with <commit>)` 与
+  `generated/excluded paths (NOT content-verified)` 分成两行。
 - **preflight 通过 ≠ 构建输入全部已验证**：生成产物路径的字节默认不在已验证范围内。
 
 ## 生成产物契约（`public/site` 等 ignored 构建产物）
@@ -159,8 +188,10 @@ python scripts/release_preflight.py --intent <release-intent.json> --repo-root .
 报告在成功与失败两种情况下都会输出：
 
 ```
-content-verified paths: [...]
+content-verified paths (byte-compared with <source_commit>): [...]
 generated/excluded paths (NOT content-verified): [...]
+NOTE: the compared set is not a proof that every build input is verified;
+      generated/excluded paths are outside the compared set.
 NOTE: a passing preflight is not release authorization; deploy_vps.sh has no built-in gate,
       so the release gate is still procedural and remains a release blocker.
 ```

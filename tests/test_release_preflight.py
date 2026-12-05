@@ -439,6 +439,66 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertFalse(report.ok)
         self.assertIn("build_context_content_manifest_symlink_forbidden", self.codes(report))
 
+    # --- export directory: source-commit proof (D1) -----------------------
+
+    def test_dirty_file_with_self_hash_and_self_declared_commit_is_rejected(self):
+        """The manifest records the tampered file's own hash, so only a git-tree comparison can catch it."""
+        export = self.export_context()
+        manifest = self.content_manifest(export)
+        (export / "app.py").write_text("# tampered, then re-hashed into the manifest\n")
+        manifest["files"]["app.py"] = sha256_file(export / "app.py")
+        (export / ".codex-source-revision.json").write_text(json.dumps({"commit": self.source_commit}))
+        report = self.run_check(build_context=self.export_intent(export, manifest))
+        self.assertFalse(report.ok, report.render())
+        self.assertIn("build_context_content_mismatch", self.codes(report))
+        self.assertTrue(any("app.py" in failure.message for failure in report.failures))
+        self.assertNotIn("app.py", report.verified_paths)
+
+    def test_export_file_absent_from_the_source_commit_tree_is_rejected(self):
+        export = self.export_context()
+        manifest = self.content_manifest(export)
+        extra = export / "extra-input.py"
+        extra.write_text("# not in the source commit\n")
+        manifest["files"]["extra-input.py"] = sha256_file(extra)
+        report = self.run_check(build_context=self.export_intent(export, manifest))
+        self.assertFalse(report.ok, report.render())
+        self.assertIn("build_context_content_not_in_source_commit", self.codes(report))
+        self.assertTrue(any("extra-input.py" in failure.message for failure in report.failures))
+
+    def test_export_source_commit_object_must_be_available_in_repo_root(self):
+        export = self.export_context()
+        plain = self.root / "not-a-repo"
+        plain.mkdir()
+        (plain / "README.md").write_text("no git here\n")
+        intent = self.intent(build_context=self.export_intent(export, self.content_manifest(export)))
+        report = run_preflight(intent, repo_root=plain)
+        self.assertFalse(report.ok, report.render())
+        self.assertIn("build_context_source_commit_unavailable", self.codes(report))
+        self.assertEqual(report.verified_paths, [])
+        self.assertNotIn("build context provenance verified", report.render())
+
+    def test_export_report_states_the_compared_commit_and_the_scope(self):
+        export = self.export_context()
+        report = self.run_check(build_context=self.export_intent(export, self.content_manifest(export)))
+        self.assertTrue(report.ok, report.render())
+        self.assertEqual(report.verified_against, self.source_commit)
+        self.assertIn("app.py", report.verified_paths)
+        self.assertIn("public/site", report.generated_paths)
+        self.assertNotIn("public/site", report.verified_paths)
+        rendered = report.render()
+        self.assertIn(self.source_commit, rendered)
+        self.assertIn("content-verified", rendered)
+        self.assertIn("generated/excluded", rendered)
+        self.assertIn("not a proof that every build input is verified", rendered)
+
+    def test_export_verified_set_still_requires_manifest_coverage(self):
+        export = self.export_context()
+        manifest = self.content_manifest(export)
+        manifest["files"].pop("jindan_web.py")
+        report = self.run_check(build_context=self.export_intent(export, manifest))
+        self.assertFalse(report.ok)
+        self.assertIn("build_context_content_manifest_incomplete", self.codes(report))
+
     # --- provenance: declaration and kind --------------------------------
 
     def test_stale_host_source_copy_cannot_be_used_as_a_verified_context(self):
