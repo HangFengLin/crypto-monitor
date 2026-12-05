@@ -29,7 +29,10 @@ from data_client import (
 BINANCE_DATA_BASE = "https://data.binance.vision/data/futures/um"
 BINANCE_FUTURES_BASE = "https://fapi.binance.com"
 OKX_FUNDING_HISTORY_PATH = "/api/v5/public/funding-rate-history"
+OKX_ARCHIVE_QUERY_CHUNK_MONTHS = 3
+OKX_HISTORY_MARK_PRICE_CANDLES_PATH = "/api/v5/market/history-mark-price-candles"
 OKX_HISTORICAL_DOWNLOAD_LINK = "/priapi/v5/broker/public/trade-data/download-link"
+OKX_MARK_PRICE_CANDLE_SOURCE = "okx_history_mark_price_candles"
 
 
 def utc_millis(value: date | datetime | str | pd.Timestamp) -> int:
@@ -435,13 +438,120 @@ def fetch_okx_funding_history(
     return result
 
 
+def _parse_okx_mark_price_candle(row: list[Any]) -> dict[str, Any]:
+    """Normalize one public mark-price candle row to {timestamp, open, confirm, source}.
+
+    Mark-price candle rows are ``[ts, o, h, l, c, confirm]`` — shorter than the
+    traded-candle rows, which append volume columns before ``confirm``. A row
+    without an explicit ``confirm`` field stays unconfirmed instead of being
+    assumed settled.
+    """
+    return {
+        "timestamp": int(row[0]),
+        "open": float(row[1]),
+        "confirm": str(row[5]) if len(row) > 5 else "",
+        "source": OKX_MARK_PRICE_CANDLE_SOURCE,
+    }
+
+
+def _select_mark_price_rows(rows: list[dict[str, Any]], include_unconfirmed: bool) -> list[dict[str, Any]]:
+    if include_unconfirmed:
+        return [dict(row) for row in rows]
+    return [dict(row) for row in rows if str(row.get("confirm")) == "1"]
+
+
+def fetch_okx_mark_price_candles(
+    inst_id: str,
+    start: date | datetime | str | pd.Timestamp,
+    end: date | datetime | str | pd.Timestamp,
+    *,
+    cache_dir: Path | None = None,
+    bar: str = "4H",
+    max_pages: int = 200,
+    include_unconfirmed: bool = False,
+    page_stats: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Load confirmed public mark-price candles for ``[start, end)``.
+
+    OKX publishes no mark price in its funding-rate archives, so this endpoint
+    is the only official public source for a historical settlement mark price.
+    ``bar`` is a mark-candle grid label such as ``4H``; a settlement instant is
+    only usable when a candle starts exactly at that instant.
+
+    Only rows with ``start <= ts < end`` and ``confirm == "1"`` are returned.
+    ``include_unconfirmed=True`` keeps unconfirmed rows so callers can tell a
+    missing candle from an unconfirmed one; the cache always stores every
+    in-window row and the confirmation filter is applied on return.
+
+    ``page_stats`` is an optional out-parameter. When a dict is supplied it
+    receives ``{"pages": int, "exhausted": bool}`` so a caller can distinguish a
+    covered window from a page-budget truncation without changing this list
+    return value. A budget-truncated window is never written to the cache.
+    """
+    start_ms, end_ms = utc_millis(start), utc_millis(end)
+    if start_ms >= end_ms:
+        raise ValueError("invalid mark price interval")
+    if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1:
+        raise ValueError("invalid pagination budget")
+    cache_path = _range_cache_path(
+        cache_dir,
+        ["okx", "swap", "mark_price_candles", bar.lower(), inst_id, "history"],
+        start_ms,
+        end_ms,
+    )
+    cached = _load_cached_rows(cache_path)
+    if cached is not None:
+        if page_stats is not None:
+            page_stats.update(pages=0, exhausted=True)
+        return _select_mark_price_rows(cached, include_unconfirmed)
+    rows: list[dict[str, Any]] = []
+    after = end_ms
+    pages = 0
+    exhausted = False
+    while pages < max_pages:
+        query: dict[str, Any] = {"instId": inst_id, "bar": bar, "limit": 100, "after": after}
+        payload = read_json_url(f"{OKX_BASE_URL}{OKX_HISTORY_MARK_PRICE_CANDLES_PATH}?{urllib.parse.urlencode(query)}")
+        pages += 1
+        if str(payload.get("code")) != "0":
+            raise RuntimeError(f"OKX mark price candles failed: {payload.get('msg') or payload}")
+        batch = payload.get("data", [])
+        if not batch:
+            exhausted = True
+            break
+        timestamps = [int(row[0]) for row in batch]
+        # ``after`` returns rows strictly earlier than the cursor, newest first.
+        # A repeated or non-advancing page would silently duplicate settlements.
+        if any(later >= earlier for earlier, later in zip(timestamps, timestamps[1:])) or timestamps[-1] >= after:
+            raise ValueError("mark price pagination must advance strictly")
+        earliest = timestamps[-1]
+        rows.extend(_parse_okx_mark_price_candle(row) for row in batch if start_ms <= int(row[0]) < end_ms)
+        if earliest < start_ms:
+            exhausted = True
+            break
+        after = earliest
+        time.sleep(0.08)
+    result = [dict(row) for _, row in sorted({row["timestamp"]: row for row in rows}.items())]
+    if cache_path is not None and exhausted:
+        write_json(cache_path, result)
+    if page_stats is not None:
+        page_stats.update(pages=pages, exhausted=exhausted)
+    return _select_mark_price_rows(result, include_unconfirmed)
+
+
 def fetch_okx_funding_archives(
     inst_id: str,
     start: date | datetime | str | pd.Timestamp,
     end: date | datetime | str | pd.Timestamp,
     cache_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """Download OKX's official monthly funding-rate archives by calendar year."""
+    """Download OKX's official monthly funding-rate archives in bounded queries.
+
+    The download center rejects ranges longer than six months, and a monthly
+    archive is only returned when its month start falls inside the requested
+    range. Query month-aligned groups (``OKX_ARCHIVE_QUERY_CHUNK_MONTHS``) so a
+    window longer than that is fetched in chunks while every month in the
+    window is still requested exactly once and boundary months are not dropped.
+    """
     start_ts = pd.Timestamp(start)
     end_ts = pd.Timestamp(end)
     start_ts = start_ts.tz_localize("UTC") if start_ts.tzinfo is None else start_ts.tz_convert("UTC")
@@ -450,12 +560,17 @@ def fetch_okx_funding_archives(
     inst_family = inst_id.removesuffix("-SWAP")
     rows: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    for year in range(start_ts.year, end_ts.year + 1):
-        year_start = pd.Timestamp(year=year, month=1, day=1, tz="UTC")
-        year_end = pd.Timestamp(year=year, month=12, day=31, tz="UTC")
-        query_start = max(start_ts.normalize(), year_start)
-        query_end = min(end_ts - pd.Timedelta(milliseconds=1), year_end)
-        if query_end < query_start:
+    month_starts: list[pd.Timestamp] = []
+    cursor = pd.Timestamp(year=start_ts.year, month=start_ts.month, day=1, tz="UTC")
+    last_month = pd.Timestamp(year=end_ts.year, month=end_ts.month, day=1, tz="UTC")
+    while cursor <= last_month:
+        month_starts.append(cursor)
+        cursor += pd.DateOffset(months=1)
+    for index in range(0, len(month_starts), OKX_ARCHIVE_QUERY_CHUNK_MONTHS):
+        next_index = index + OKX_ARCHIVE_QUERY_CHUNK_MONTHS
+        query_start = month_starts[index]
+        query_end = min(end_ts, month_starts[next_index] if next_index < len(month_starts) else end_ts)
+        if query_end <= query_start:
             continue
         payload = {
             "module": "3",
@@ -464,7 +579,7 @@ def fetch_okx_funding_archives(
             "dateQuery": {
                 "dateAggrType": "monthly",
                 "begin": str(utc_millis(query_start)),
-                "end": str(utc_millis(query_end)),
+                "end": str(utc_millis(query_end) - 1),
             },
         }
         response = _post_json_url(f"{OKX_BASE_URL}{OKX_HISTORICAL_DOWNLOAD_LINK}", payload)

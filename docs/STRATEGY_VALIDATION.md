@@ -40,6 +40,20 @@ python3 strategy_validation.py \
 资金规模、风险比例、并发持仓、名义手续费和滑点需要事先确定；示例数值不能代替真实
 经济与风险验收协议。正式账户只接受 `linear_usdm_v1` 与 `entry_bar_is_first`。
 
+## 资金费取证入口
+
+资金费证据由独立的只读取证器生成，不属于本程序的运行流程：
+
+- Binance：`research_funding_data.collect_funding(symbol, start, end)`（公开 `/fapi/v1/fundingRate`，原生带 `markPrice`）。
+- OKX：`research_funding_data.collect_okx_funding(symbol, inst_id, start, end, ...)`。OKX 官方归档没有
+  mark price，结算 mark price 由公开只读接口 `/api/v5/market/history-mark-price-candles` 在结算整点的
+  K 线 `open` 重建（`mark_price_field="open_at_settlement"`），不是资金费接口原生 `markPrice` 字段；
+  `symbol` 与 `inst_id` 都必须取自冻结快照，取值规则与缺口语义见
+  [ACCOUNT_VALIDATION_CONTRACT.md](ACCOUNT_VALIDATION_CONTRACT.md#okx-资金费证据的生成方式)。
+
+取证产物（证据 JSON、缓存归档、冒烟日志）**不进 Git**；`experiments/` 目录下的
+`account_contract.json` 数值与正式晋级回测未获授权，取证器本身不写合同、不生成 `experiments/`。
+
 默认研究区间为最近完整 UTC 日之前两年、市值前 100 的 Binance USD-M 永续，并把同一
 快照中排名最高的 20 个 OKX SWAP 留作晋级复核。先冻结品种池，并为池内全部品种准备
 账户合同的资金费 SHA 绑定，再运行：
@@ -130,6 +144,18 @@ python3 strategy_validation.py \
 - 候选集合预先声明，不在训练窗内继续拟合参数；240 天训练窗和 60 天验证窗边界
   会写入产物，验证期只检验预声明候选。
 
+## 本机运行档位
+
+本机（MacBook Air M5 / 16 GB）全池推荐 workers 与内存/磁盘检查见
+[LOCAL_BACKTEST_PROFILE.md](LOCAL_BACKTEST_PROFILE.md)。正式口径不受影响。
+
+## 本地 experiments 输入（不入库）
+
+正式验证的 `experiments/` 输入包（universe 快照、`account_contract.json`、`funding_evidence/**`）只留在
+运行机器上：仓库 `.gitignore` 忽略 `experiments/**`，仅放行薄 `experiments/README.md` 模板与 `.gitkeep`。
+证据的可信身份是合同内逐品种 `path + sha256` 绑定与快照/合同字节 sha256；不把证据大文件提交进公开仓，
+重生成时另走新窗口/新合同并保留审计记录。本目录不是可发布证据，正式晋级与部署仍须单独授权。
+
 ## 候选覆盖文件
 
 额外候选只能写在独立 YAML 中，且顶层只能包含 `strategy`。每个候选仍应只改变一个
@@ -169,7 +195,12 @@ candidates:
 - `manifest.json`、`data_config_hashes.json`、`artifact_hashes.json`：区间、随机种子、配置、缓存数据和产物哈希。
 - `report_source_notes.json`：技术报告章节契约、图表映射、来源产物和图表省略原因。
 - `universe_snapshot.json`：不可变研究池快照及排除原因。
-- `data_coverage.csv`：各品种 K 线、资金费率和 OI 覆盖情况。
+- `data_coverage.csv`：各品种 K 线、资金费率和 OI 覆盖情况。这些是**全局诊断列，包含
+  上市前区间**，不是评分闸门；本文件不因按品种评分而改变列或语义。
+- `scoring_coverage.csv`：按品种评分覆盖证据，每个 (exchange, symbol, fold) 一行，列为
+  `exchange,symbol,fold,scoring_start,scoring_end,scoring_expected_bars,scoring_bars,scoring_missing_bars,coverage_semantics`。
+  `scoring_start`/`scoring_end` 为 UTC 毫秒时间戳，`scoring_expected_bars = (scoring_end - scoring_start)/step`，
+  `scoring_missing_bars` 必须为 0，`coverage_semantics` 固定为 `per_symbol_listing_first_bar`。
 - `coverage_gate.json`：每个交易所请求、已评估、失败及异常品种名单和哈希。任一冻结
   品种准备失败会在筛选前停止，仍保存覆盖错误，不能生成晋级结果。
 - `account_contract.json`、`account_replays/`：原账户合同字节及统一资金回放的成交、
@@ -185,6 +216,24 @@ candidates:
 账户净值包含收盘时的持仓浮盈亏；它不能证明盘中最坏回撤，也不能代替真实保证金、
 强平和盘口成本验收。资金费文件的 `complete` 和来源声明需要独立复核，哈希只能证明
 绑定与字节完整性。程序筛选通过仍为 `RESEARCH_ONLY`，不等于通过绝对经济目标。
+
+## 按品种上市首 bar 起评分
+
+每个品种 s 的评分/账户窗口是 `[eff_start(s), score_end)`，其中
+`eff_start(s) = max(score_start, first_bar(s))`，`first_bar(s)` 是数据集中该品种首根真实
+bar 的 open_time（不合成、不前向填充）。
+
+- 硬门槛按品种保留：上市后任何内部缺口仍然拒绝；不缩池、不挪全局窗口、不合成或填充 bar。
+- `first_bar(s) <= score_start` 的品种行为与旧实现逐字节一致。
+- 信号预热不变：`len(ready) < 100` 时引擎返回 wait；调用方的 `ready[-250:]` 只是传递上限，
+  不是门槛，不引入 `first_bar + 250*step`，也不加严。
+- 资金费不放松：仍按每品种自身 bar 覆盖校验 `complete`、`start <= bars_start`、`end >= bars_end`；
+  晚上市品种证据（`start` 为研究窗起点、`records` 起于上市后）在 `bars_start = first_bar(s)`
+  下通过，上市后缺任一所需结算仍拒绝。
+- 审计字段：`manifest.json` 写入 `coverage_semantics="per_symbol_listing_first_bar"`、
+  `coverage_semantics_authority`（含 owner 授权与设计 sha256）、
+  `coverage_semantics_note`（上市后缺口仍拒绝；全局 `data_coverage.csv` 列含上市前诊断，
+  非本闸门；**这不是 20260621 旧报告的语义**）。逐品种 `scoring_start` 见 `scoring_coverage.csv`。
 
 默认 `--min-group-trades 30`，统计输出包含 Wilson 95% 胜率区间、按 UTC 周分块的
 bootstrap 区间，以及候选间比较的 BH-FDR 0.10 校正。最终 20% 测试集只在选定候选后
@@ -210,3 +259,9 @@ python3 resume_strategy_validation.py \
 
 重放已经看过的历史区间仍是已曝光样本；更换目录、修复代码或重建账户不会使它成为
 未见过的样本外数据。缺失任一冻结品种或完整资金费来源，程序硬失败并保留阻塞原因。
+
+## L0 研究/冒烟层
+
+快速冒烟与 VectorBT 快速筛选属于 **L0 研究层**，输出目录与权威标记都与正式验证分开，
+冒烟通过不代表晋级通过。入口、输出约定与防混层护栏见
+[L0_RESEARCH_WORKBENCH.md](L0_RESEARCH_WORKBENCH.md)。

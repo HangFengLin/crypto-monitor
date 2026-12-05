@@ -44,12 +44,38 @@ from project_signal_backtest import (
 )
 from strategy import DEFAULT_CONFIG, HIGHER_TREND_INTERVAL, ProjectSignalEngine, StrategyConfig
 from strategy_universe import STABLE_BASE_ASSETS
-from validation_account import account_evidence_valid, freeze_coverage, load_contract, load_funding, run_account_window
+from validation_account import (
+    COVERAGE_SEMANTICS,
+    account_evidence_valid,
+    freeze_coverage,
+    load_contract,
+    load_funding,
+    run_account_window,
+)
 
 BINANCE_FUTURES_EXCHANGE_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_FUTURES_TICKERS = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 DEFAULT_SEED = 20260620
 PREPARED_CACHE_VERSION = 2
+SCORING_COVERAGE_COLUMNS = [
+    "exchange",
+    "symbol",
+    "fold",
+    "scoring_start",
+    "scoring_end",
+    "scoring_expected_bars",
+    "scoring_bars",
+    "scoring_missing_bars",
+    "coverage_semantics",
+]
+COVERAGE_SEMANTICS_AUTHORITY = (
+    "owner planner item20 e319; design sha256 "
+    "7dd18d248ae9d1e727f7c901196ba9959d509151685446fa8425d43324374c22"
+)
+COVERAGE_SEMANTICS_NOTE = (
+    "每品种从 max(score_start,first_bar) 起评分；上市后缺口仍拒绝；"
+    "全局 data_coverage 列含上市前诊断，非本闸门；这不是 20260621 旧报告的语义"
+)
 CANDIDATE_FAMILY_FIELDS = {
     "confirmation": {"confirmation_mode"},
     "divergence": {"min_divergence_strength"},
@@ -519,13 +545,14 @@ def run_window(
     exchange: str = "binance",
     fee_multiplier: int = 1,
     slippage_multiplier: int = 1,
+    scoring_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[list[SignalTrade], pd.DataFrame, dict[str, Any]]:
     if getattr(args, "account_contract", None):
         if fee_rate is not None:
             raise ValueError("account costs must use explicit frozen multipliers")
         return run_account_window(datasets, config, score_start, score_end, args,
                                   exchange=exchange, fee_multiplier=fee_multiplier,
-                                  slippage_multiplier=slippage_multiplier)
+                                  slippage_multiplier=slippage_multiplier, scoring_rows=scoring_rows)
     metadata = validation_execution_metadata(args)
     interval_delta = pd.Timedelta(milliseconds=interval_ms(args.interval))
     warmup = 250 * interval_delta
@@ -613,10 +640,11 @@ def evaluate_validation_candidates(
     candidates: list[dict[str, Any]],
     windows: list[dict[str, pd.Timestamp]],
     args: argparse.Namespace,
-) -> tuple[pd.DataFrame, dict[str, list[dict[str, Any]]], dict[str, pd.DataFrame]]:
+) -> tuple[pd.DataFrame, dict[str, list[dict[str, Any]]], dict[str, pd.DataFrame], list[dict[str, Any]]]:
     metric_rows: list[dict[str, Any]] = []
     trades_by_candidate: dict[str, list[dict[str, Any]]] = {candidate["name"]: [] for candidate in candidates}
     symbols_by_candidate: dict[str, list[pd.DataFrame]] = {candidate["name"]: [] for candidate in candidates}
+    scoring_by_fold: dict[tuple[str, str, str], dict[str, Any]] = {}
     worker_count = max(1, int(getattr(args, "evaluation_workers", 1)))
     executor_context: Any = (
         concurrent.futures.ProcessPoolExecutor(max_workers=worker_count)
@@ -627,6 +655,7 @@ def evaluate_validation_candidates(
         for window in windows:
             for candidate in candidates:
                 config = config_with_overrides(candidate["overrides"])
+                collected: list[dict[str, Any]] = []
                 trades, symbol_metrics, metrics = run_window(
                     datasets,
                     config,
@@ -634,7 +663,15 @@ def evaluate_validation_candidates(
                     window["validation_end"],
                     args,
                     executor=executor_context,
+                    scoring_rows=collected,
                 )
+                for row in collected:
+                    key = (str(row["exchange"]), str(row["symbol"]), str(window["fold"]))
+                    item = {**row, "fold": window["fold"]}
+                    frozen = scoring_by_fold.get(key)
+                    if frozen is not None and frozen != item:
+                        raise ValueError(f"inconsistent per-symbol scoring coverage across candidates: {key}")
+                    scoring_by_fold[key] = item
                 metric_rows.append(
                     {
                         "candidate": candidate["name"],
@@ -657,7 +694,7 @@ def evaluate_validation_candidates(
             executor_context.shutdown(wait=True)
     return pd.DataFrame(metric_rows), trades_by_candidate, {
         key: pd.concat(value, ignore_index=True) if value else pd.DataFrame() for key, value in symbols_by_candidate.items()
-    }
+    }, list(scoring_by_fold.values())
 
 
 def compare_candidates(
@@ -1020,6 +1057,7 @@ def render_report(
                 "manifest.json",
                 "data_config_hashes.json",
                 "data_coverage.csv",
+                "scoring_coverage.csv",
                 "coverage_gate.json",
                 "candidate_registry.json",
                 "fold_metrics.csv",
@@ -1050,13 +1088,27 @@ code{{background:#F4F5F7;padding:2px 5px;border-radius:4px}}
 <section data-contract-section="key-findings"><h2>{'最终测试否决候选，继续使用基线' if status == 'baseline_retained' else '候选通过全部最终门槛' if status == 'candidate_passed' else '网络与产物链路完成冒烟'}</h2><p>门槛必须同时成立；任何一项失败都会保留基线。下表直接列出最终测试、成本压力、跨交易所方向和盈利集中度证据。</p><div class="scroll">{gate_evidence}</div><h3>最终测试与跨交易所指标</h3><div class="scroll">{test_evidence}</div><h3>验证期候选收益增量</h3><p>图中横轴是候选相对基线的每笔净收益增量；蓝色只表示通过验证期联合门槛，不表示获得新的样本外有效性或交易授权。</p>{chart_html}<div class="scroll">{html_table(comparison,['candidate','family','delta','ci_low','ci_high','p_value','q_value','fold_positive_ratio','symbol_nonworse_ratio','max_drawdown_ratio','validation_gate'],{'delta','ci_low','ci_high','fold_positive_ratio','symbol_nonworse_ratio'})}</div></section>
 <section data-contract-section="scope-data-and-metric-definitions"><h2>研究范围与指标定义</h2><p>研究区间为 {html.escape(str(manifest.get('start')))} 至 {html.escape(str(manifest.get('end')))}，使用 {html.escape(str(manifest.get('interval','15m')))} K线；冻结池含 {manifest.get('binance_symbols',0)} 个 Binance USD-M 永续，OKX复核含 {manifest.get('okx_symbols_evaluated',0)} 个 SWAP。期望收益是每笔接受交易扣除成本与资金费后的算术均值。{metric_definition} 胜率区间使用 Wilson 95% 区间。{cost_definition}</p><p>资金费率和OI按源事件时间在信号K线收盘前作as-of匹配；实际发布时间与可得时间仍需独立核验。OI比率是最新15分钟值除以前19个值的均值；OKX的OI明确使用 Binance USD-M 对应合约作为代理。</p></section>
 <section data-contract-section="methodology"><h2>固定候选与时间样本外设计</h2><p>最后20%时间定义为冻结最终测试窗口；是否尚未曝光须由独立协议证明，恢复旧报告始终属于已曝光诊断；前80%采用240天训练、60天验证、每60天滚动一次，并在分段间隔离96根15分钟K线。候选只改变一个参数族，不在训练窗内连续拟合。验证期增量使用UTC周分块的 {manifest.get('bootstrap_iterations',2000)} 次bootstrap和固定种子 {manifest.get('bootstrap_seed',20260620)}，随后执行BH-FDR 0.10校正。</p><div class="scroll">{html_table(fold_metrics,['candidate','fold','validation_start','validation_end','total_trades','win_rate','expectancy','max_drawdown'],{'win_rate','expectancy','max_drawdown'},50)}</div><h3>探索性分组只用于提出假设</h3><p>下表仅包含至少 {manifest.get('min_group_trades',30)} 笔的单维或预声明二维分组；完整8维联合表仅作为原始诊断，不参与候选生成或晋级。</p><div class="scroll">{html_table(group_stats,['group_dimensions','group_value','trades','win_rate','win_rate_ci_low','win_rate_ci_high','avg_return'],{'win_rate','win_rate_ci_low','win_rate_ci_high','avg_return'},40)}</div></section>
-<section data-contract-section="limitations-uncertainty-and-robustness-checks"><h2>稳健性与仍然存在的限制</h2><ul><li>RESEARCH_ONLY：未设定真实客户资金和绝对经济目标，不因筛选通过而授权交易；新样本外有效性需另行冻结与补证。</li><li>所有请求、已评估、失败品种在 coverage_gate.json 冻结；缺失账户、资金费、完整覆盖均阻断正式筛选。</li><li>候选验证增量经过周分块bootstrap与FDR校正，但最终候选只有 {int(candidate_test.get('total_trades',0)) if candidate_test else 0} 笔；低于100笔门槛时不作晋级解释。</li><li>OKX使用自身K线与官方历史资金费率；OI使用 Binance USD-M 代理，不能视为OKX原生持仓结构。</li><li>品种池按研究日快照冻结，因此仍存在幸存者、上市时间与当前市值选择偏差。</li><li>不同上市日期导致单品种历史长度不同；覆盖报告保留每个品种的首尾时间和缺失比例。</li><li>生产 <code>config.yaml</code> 运行前后哈希一致，未部署、未重启服务。</li></ul></section>
+<section data-contract-section="limitations-uncertainty-and-robustness-checks"><h2>稳健性与仍然存在的限制</h2><ul><li>RESEARCH_ONLY：未设定真实客户资金和绝对经济目标，不因筛选通过而授权交易；新样本外有效性需另行冻结与补证。</li><li>所有请求、已评估、失败品种在 coverage_gate.json 冻结；缺失账户、资金费、完整覆盖均阻断正式筛选。</li><li>候选验证增量经过周分块bootstrap与FDR校正，但最终候选只有 {int(candidate_test.get('total_trades',0)) if candidate_test else 0} 笔；低于100笔门槛时不作晋级解释。</li><li>OKX使用自身K线与官方历史资金费率；OI使用 Binance USD-M 代理，不能视为OKX原生持仓结构。</li><li>品种池按研究日快照冻结，因此仍存在幸存者、上市时间与当前市值选择偏差。</li><li>不同上市日期导致单品种历史长度不同；覆盖报告保留每个品种的首尾时间和缺失比例。</li><li>晚上市品种只在上市后参与评分（每品种从 max(score_start, 该品种首根真实K线) 起）；逐品种 scoring_start 见 scoring_coverage.csv。全局 data_coverage.csv 列含上市前区间，仅为诊断比，不是本评分闸门；这不是 20260621 旧报告的语义。</li><li>生产 <code>config.yaml</code> 运行前后哈希一致，未部署、未重启服务。</li></ul></section>
 <section data-contract-section="recommended-next-steps"><h2>建议下一步</h2><p>{'候选只能进入后续模拟盘一致性验证，不能直接实盘。' if status == 'candidate_passed' else '执行完整两年多品种验证。' if status == 'smoke_only' else '继续积累新样本；不要因本次未晋级而放宽统计门槛。'}</p></section>
 <section data-contract-section="further-questions"><h2>仍需持续观察</h2><p>下一阶段须先冻结未曝光样本与客户经济目标，并补足两交易所资金费原始来源与覆盖证据；工程回放结果不授权下单或启动服务。</p></section>
 </main></body></html>"""
     path = output_dir / "report.html"
     path.write_text(report, encoding="utf-8")
     return path
+
+
+def ensure_research_output_dir(output_dir: Path, *, smoke: bool) -> None:
+    """L0 smoke runs and L1 promotion runs must never share a directory shape.
+
+    A smoke run may not write into a ``strategy_validation_*`` promotion
+    directory, and a formal run may not write into a ``research_smoke_*`` one;
+    this keeps the two layers distinguishable from the directory name alone.
+    """
+    name = Path(output_dir).name
+    if smoke and name.startswith("strategy_validation_"):
+        raise RuntimeError("smoke research output must not use a promotion directory")
+    if not smoke and name.startswith("research_smoke_"):
+        raise RuntimeError("formal validation output must not use a research_smoke directory")
 
 
 def run_validation(args: argparse.Namespace) -> Path:
@@ -1069,8 +1121,12 @@ def run_validation(args: argparse.Namespace) -> Path:
     production_config_path = Path("config.yaml")
     production_config_hash_before = sha256_file(production_config_path) if production_config_path.exists() else None
     start, end = default_window(args)
-    run_label = datetime.now(timezone.utc).strftime("strategy_validation_%Y%m%dT%H%M%SZ") + ("_smoke" if args.smoke else "")
+    if args.smoke:
+        run_label = "research_smoke_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    else:
+        run_label = "strategy_validation_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_dir = Path(args.reports_dir) / run_label
+    ensure_research_output_dir(output_dir, smoke=bool(args.smoke))
     output_dir.mkdir(parents=True, exist_ok=False)
     args._account_output_dir = str(output_dir)
     if getattr(args, "account_contract", None):
@@ -1126,7 +1182,7 @@ def run_validation(args: argparse.Namespace) -> Path:
     if not windows:
         raise RuntimeError("history window is too short for the configured 240d/60d walk-forward")
 
-    fold_metrics, validation_trades, validation_symbol_metrics = evaluate_validation_candidates(datasets, candidates, windows, args)
+    fold_metrics, validation_trades, validation_symbol_metrics, scoring_rows = evaluate_validation_candidates(datasets, candidates, windows, args)
     comparison = compare_candidates(candidates, fold_metrics, validation_trades, validation_symbol_metrics, args.bootstrap_iterations, args.seed)
     selected_name: str | None = None
     if not args.smoke and not comparison.empty:
@@ -1137,9 +1193,23 @@ def run_validation(args: argparse.Namespace) -> Path:
     test_summary: dict[str, Any] = {"status": "smoke_only" if args.smoke else "baseline_retained", "selected_candidate": selected_name}
     final_test_trades: list[SignalTrade] = []
     okx_symbols_evaluated = len(okx_datasets)
+    final_scoring: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _record_final_scoring(rows: list[dict[str, Any]], fold: str) -> None:
+        for row in rows:
+            item = {**row, "fold": fold}
+            key = (str(item["exchange"]), str(item["symbol"]), fold)
+            previous = final_scoring.get(key)
+            if previous is not None and previous != item:
+                raise ValueError(f"inconsistent per-symbol scoring coverage across final runs: {key}")
+            final_scoring[key] = item
+
     if selected_name:
         selected = next(candidate for candidate in candidates if candidate["name"] == selected_name)
-        baseline_test, _baseline_symbols, baseline_metrics = run_window(datasets, DEFAULT_CONFIG, test_start, end, args)
+        test_scoring_rows: list[dict[str, Any]] = []
+        baseline_test, _baseline_symbols, baseline_metrics = run_window(
+            datasets, DEFAULT_CONFIG, test_start, end, args, scoring_rows=test_scoring_rows)
+        _record_final_scoring(test_scoring_rows, "final_test")
         candidate_test, candidate_symbols, candidate_metrics = run_window(datasets, config_with_overrides(selected["overrides"]), test_start, end, args)
         _double_trades, _double_symbols, double_metrics = run_window(
             datasets, config_with_overrides(selected["overrides"]), test_start, end, args,
@@ -1147,7 +1217,11 @@ def run_validation(args: argparse.Namespace) -> Path:
         okx_delta_ok = False
         okx_metrics: dict[str, Any] = {"skipped": True} if args.skip_okx else {}
         if not args.skip_okx:
-            okx_baseline, _a, okx_baseline_metrics = run_window(okx_datasets, DEFAULT_CONFIG, test_start, end, args, exchange="okx")
+            okx_scoring_rows: list[dict[str, Any]] = []
+            okx_baseline, _a, okx_baseline_metrics = run_window(
+                okx_datasets, DEFAULT_CONFIG, test_start, end, args, exchange="okx",
+                scoring_rows=okx_scoring_rows)
+            _record_final_scoring(okx_scoring_rows, "final_test")
             okx_candidate, _b, okx_candidate_metrics = run_window(okx_datasets, config_with_overrides(selected["overrides"]), test_start, end, args, exchange="okx")
             okx_metrics = {"baseline": okx_baseline_metrics, "candidate": okx_candidate_metrics}
             okx_delta_ok = (account_evidence_valid(okx_baseline_metrics) and account_evidence_valid(okx_candidate_metrics)
@@ -1187,6 +1261,22 @@ def run_validation(args: argparse.Namespace) -> Path:
     comparison.to_csv(output_dir / "candidate_comparison.csv", index=False)
     coverage_frame = pd.DataFrame(coverage_rows)
     coverage_frame.to_csv(output_dir / "data_coverage.csv", index=False)
+    # Independent per-symbol scoring evidence; data_coverage.csv keeps its
+    # global diagnostic columns (which include pre-listing intervals).
+    if final_scoring:
+        merged_scoring = {
+            (str(row["exchange"]), str(row["symbol"]), str(row["fold"])): row
+            for row in scoring_rows
+        }
+        for key, row in final_scoring.items():
+            previous = merged_scoring.get(key)
+            if previous is not None and previous != row:
+                raise ValueError(f"inconsistent per-symbol scoring coverage across windows: {key}")
+            merged_scoring[key] = row
+        scoring_rows = list(merged_scoring.values())
+    pd.DataFrame(scoring_rows, columns=SCORING_COVERAGE_COLUMNS).to_csv(
+        output_dir / "scoring_coverage.csv", index=False
+    )
     group_source = pd.DataFrame(trade_records(final_test_trades)) if final_test_trades else pd.DataFrame(validation_trades.get("baseline", []))
     group_stats, full_groups = build_exploratory_group_tables(group_source, min_trades=args.min_group_trades) if not group_source.empty else (pd.DataFrame(), pd.DataFrame())
     group_stats.to_csv(output_dir / "group_stats.csv", index=False)
@@ -1215,6 +1305,11 @@ def run_validation(args: argparse.Namespace) -> Path:
         "arguments": vars(args),
         "execution_metadata": accounting_metadata,
         "coverage_gate": args._coverage_by_exchange,
+        "coverage_semantics": COVERAGE_SEMANTICS,
+        "coverage_semantics_authority": COVERAGE_SEMANTICS_AUTHORITY,
+        "coverage_semantics_note": COVERAGE_SEMANTICS_NOTE,
+        "l0_smoke": bool(args.smoke),
+        "output_kind": "research_smoke" if args.smoke else "formal_validation",
         "account_verified": bool(not fold_metrics.empty and
                                   all(account_evidence_valid(row) for row in fold_metrics.to_dict("records"))),
         "prior_report": getattr(args, "_prior_report", None),
