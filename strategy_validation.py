@@ -121,7 +121,42 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--account-contract", default=None, help="显式冻结研究账户/成本及按交易所资金费源SHA合同；缺失时仅诊断不可晋级")
     parser.add_argument("--skip-okx", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="仅运行BTC最近7天网络/产物冒烟验证")
+    parser.add_argument(
+        "--experiment-registry-id",
+        default=None,
+        help="P1 experiment registry id from the unified runner; bare calls omit this and set registry_missing",
+    )
     return parser.parse_args()
+
+
+def apply_registry_manifest_fields(manifest: dict[str, Any], *, experiment_registry_id: str | None) -> dict[str, Any]:
+    """Whitelist-only registry fields on the validation manifest (P1 B1).
+
+    With an id: write ``experiment_registry_id``. Without: write ``registry_missing=true``.
+    Never touches coverage / gate / candidate result fields.
+    """
+    if experiment_registry_id:
+        manifest["experiment_registry_id"] = experiment_registry_id
+        manifest.pop("registry_missing", None)
+    else:
+        manifest["registry_missing"] = True
+        manifest.pop("experiment_registry_id", None)
+    return manifest
+
+
+def allows_authoritative_candidate_path(*, experiment_registry_id: str | None, smoke: bool) -> bool:
+    """Bare (unregistered) or smoke runs must not write an authoritative candidate YAML."""
+    if smoke:
+        return False
+    return bool(experiment_registry_id)
+
+
+def registry_degraded_summary_text() -> str:
+    """Summary text for unregistered bare calls: not a formal conclusion / promotion pass."""
+    return (
+        "本跑未登记 experiment_registry_id（registry_missing=true）；"
+        "结果仅作诊断，不具备正式结论资格，亦不可作为晋级依据。"
+    )
 
 
 def validation_execution_metadata(args: argparse.Namespace) -> dict[str, Any]:
@@ -1358,7 +1393,10 @@ def run_validation(args: argparse.Namespace) -> Path:
         final_test_trades = candidate_test if test_passed else baseline_test
         pd.DataFrame(trade_records(baseline_test, candidate="baseline", phase="test")).to_csv(output_dir / "test_trades_baseline.csv", index=False)
         pd.DataFrame(trade_records(candidate_test, candidate=selected_name, phase="test")).to_csv(output_dir / "test_trades_candidate.csv", index=False)
-        if test_passed:
+        if test_passed and allows_authoritative_candidate_path(
+            experiment_registry_id=getattr(args, "experiment_registry_id", None),
+            smoke=bool(args.smoke),
+        ):
             (output_dir / "candidate_strategy.yaml").write_text(
                 yaml.safe_dump({"strategy": selected["overrides"], "evidence": {"candidate": selected_name, "base_config_sha256": strategy_hash(DEFAULT_CONFIG)}}, sort_keys=False, allow_unicode=True),
                 encoding="utf-8",
@@ -1441,6 +1479,10 @@ def run_validation(args: argparse.Namespace) -> Path:
         "skip_not_yet_listed_count": skip_not_yet_listed_count,
         "would_reject_count": int(preflight_summary.get("would_reject", 0)),
     }
+    apply_registry_manifest_fields(
+        manifest,
+        experiment_registry_id=getattr(args, "experiment_registry_id", None),
+    )
     write_json(output_dir / "manifest.json", manifest)
     write_json(output_dir / "test_summary.json", test_summary)
     write_json(output_dir / "data_config_hashes.json", build_data_config_manifest(cache_dir, output_dir / "universe_snapshot.json", candidates))
