@@ -144,6 +144,11 @@ python3 strategy_validation.py \
 - 候选集合预先声明，不在训练窗内继续拟合参数；240 天训练窗和 60 天验证窗边界
   会写入产物，验证期只检验预声明候选。
 
+## 本机运行档位
+
+本机（MacBook Air M5 / 16 GB）全池推荐 workers 与内存/磁盘检查见
+[LOCAL_BACKTEST_PROFILE.md](LOCAL_BACKTEST_PROFILE.md)。正式口径不受影响。
+
 ## 本地 experiments 输入（不入库）
 
 正式验证的 `experiments/` 输入包（universe 快照、`account_contract.json`、`funding_evidence/**`）只留在
