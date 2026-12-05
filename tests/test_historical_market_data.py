@@ -11,6 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pandas as pd
+
 import historical_market_data as hmd
 
 HOUR = 60 * 60 * 1000
@@ -171,6 +173,101 @@ class OkxMarkPriceCandlesTest(unittest.TestCase):
             hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE))
         with self.assertRaisesRegex(ValueError, "budget"):
             hmd.fetch_okx_mark_price_candles(INST_ID, at(BASE), at(BASE + FOUR_H), max_pages=0)
+
+
+class FakeArchiveLinks:
+    """Serve one synthetic monthly file per month start in the requested range."""
+
+    def __init__(self):
+        self.payloads = []
+
+    def __call__(self, _url, payload, *_args, **_kwargs):
+        self.payloads.append(payload)
+        begin = int(payload["dateQuery"]["begin"])
+        end = int(payload["dateQuery"]["end"])
+        cursor = pd.Timestamp(begin, unit="ms", tz="UTC").normalize().replace(day=1)
+        files = []
+        while utc_ms(cursor) <= end:
+            files.append(
+                {
+                    "filename": f"F-{utc_ms(cursor)}.zip",
+                    "url": f"https://example.invalid/{utc_ms(cursor)}.zip",
+                }
+            )
+            cursor += pd.DateOffset(months=1)
+        return {"code": "0", "data": {"details": [{"groupDetails": files}]}}
+
+
+def utc_ms(value):
+    return int(pd.Timestamp(value).timestamp() * 1000)
+
+
+class OkxFundingArchiveChunksTest(unittest.TestCase):
+    """Long windows are fetched in month-aligned chunks; short windows regress."""
+
+    def _fetch(self, start, end):
+        links = FakeArchiveLinks()
+
+        def parse(path, start_ms, end_ms):
+            month = int(Path(path).stem.split("-")[-1])
+            stamp = utc_ms(pd.Timestamp(month, unit="ms", tz="UTC") + pd.Timedelta(days=15))
+            if start_ms <= stamp < end_ms:
+                return [{"timestamp": stamp, "funding_rate": 0.0, "source": "okx_historical_archive"}]
+            return []
+
+        with (
+            patch("historical_market_data._post_json_url", side_effect=links),
+            patch("historical_market_data.download_cached", side_effect=lambda url, dest, **_k: Path(dest)),
+            patch("historical_market_data._parse_okx_funding_archive", side_effect=parse),
+            patch("historical_market_data.time.sleep"),
+        ):
+            rows = hmd.fetch_okx_funding_archives(INST_ID, start, end, None)
+        return links.payloads, rows
+
+    def test_long_window_is_split_into_month_aligned_chunks(self):
+        payloads, rows = self._fetch(
+            datetime(2024, 6, 20, tzinfo=timezone.utc),
+            datetime(2026, 6, 20, tzinfo=timezone.utc),
+        )
+        self.assertEqual(len(payloads), 9)  # 25 months, three per query
+        begins = []
+        for payload in payloads:
+            begin = int(payload["dateQuery"]["begin"])
+            end = int(payload["dateQuery"]["end"]) + 1
+            self.assertLessEqual(end - begin, 94 * 24 * HOUR)
+            begins.append(begin)
+        # Every month start in the window is requested exactly once.
+        months = []
+        cursor = pd.Timestamp(2024, 6, 1, tz="UTC")
+        while cursor <= pd.Timestamp(2026, 6, 1, tz="UTC"):
+            months.append(utc_ms(cursor))
+            cursor += pd.DateOffset(months=1)
+        self.assertEqual(begins, months[::3])  # one query per three months
+        self.assertEqual(len(rows), 24)  # July 2024 .. June 2026; June 2024 precedes start
+
+    def test_short_window_keeps_one_query(self):
+        payloads, rows = self._fetch(
+            datetime(2024, 7, 10, tzinfo=timezone.utc),
+            datetime(2024, 7, 20, tzinfo=timezone.utc),
+        )
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(int(payloads[0]["dateQuery"]["begin"]), utc_ms(pd.Timestamp(2024, 7, 1, tz="UTC")))
+        self.assertEqual(
+            int(payloads[0]["dateQuery"]["end"]) + 1,
+            utc_ms(datetime(2024, 7, 20, tzinfo=timezone.utc)),
+        )
+        self.assertEqual(
+            [row["timestamp"] for row in rows],
+            [utc_ms(pd.Timestamp(2024, 7, 1, tz="UTC") + pd.Timedelta(days=15))],
+        )
+
+    def test_rows_are_deduplicated_and_sorted(self):
+        _payloads, rows = self._fetch(
+            datetime(2024, 6, 20, tzinfo=timezone.utc),
+            datetime(2025, 6, 20, tzinfo=timezone.utc),
+        )
+        stamps = [row["timestamp"] for row in rows]
+        self.assertEqual(stamps, sorted(set(stamps)))
 
 
 if __name__ == "__main__":
