@@ -222,6 +222,22 @@ class PerSymbolScoringCoverageTest(unittest.TestCase):
             self.assertEqual(rows["LATE"]["exchange"], "binance")
             self.assertEqual(rows["LATE"]["coverage_semantics"], COVERAGE_SEMANTICS)
 
+    def test_window_ending_before_listing_skips_the_symbol(self):
+        """A fold that ends before listing has no scoring coverage for it."""
+        with tempfile.TemporaryDirectory() as directory:
+            data, start, _end, args, first_bar = late_listing_fixture(directory)
+            args._account_output_dir = str(Path(directory) / "out")
+            window_end = start + pd.Timedelta(minutes=15 * 40)  # late listing starts at bar 50
+            self.assertGreater(first_bar, int(window_end.timestamp() * 1000))
+            scoring_rows: list[dict] = []
+            with patch("validation_account.ProjectSignalEngine", FixtureDetector):
+                trades, _symbols, _metrics = validation.run_account_window(
+                    data, DEFAULT_CONFIG, start, window_end, args, scoring_rows=scoring_rows
+                )
+            self.assertTrue(trades)
+            self.assertTrue(all(trade.symbol != "LATE" for trade in trades))
+            self.assertEqual([row["symbol"] for row in scoring_rows], ["A"])
+
     def test_post_listing_gap_is_still_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             data, start, end, args, first_bar = late_listing_fixture(directory)

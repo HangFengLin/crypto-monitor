@@ -246,6 +246,10 @@ def run_account_window(
         # A late listing scores from its own first real bar; a full-window symbol
         # keeps eff_start == score_start and therefore identical behaviour.
         first_bar = min((int(bar["open_time"]) for bar in rows), default=start)
+        if first_bar >= end:
+            # The contract listed after this scoring window ended; it cannot
+            # trade here and has no scoring coverage to audit for this fold.
+            continue
         eff_start = max(start, first_bar)
         signal_inputs[symbol] = [bar for bar in rows if start - 250 * step <= int(bar["open_time"]) < end]
         for bar in signal_inputs[symbol]:
