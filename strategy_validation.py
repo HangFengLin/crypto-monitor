@@ -1097,6 +1097,20 @@ code{{background:#F4F5F7;padding:2px 5px;border-radius:4px}}
     return path
 
 
+def ensure_research_output_dir(output_dir: Path, *, smoke: bool) -> None:
+    """L0 smoke runs and L1 promotion runs must never share a directory shape.
+
+    A smoke run may not write into a ``strategy_validation_*`` promotion
+    directory, and a formal run may not write into a ``research_smoke_*`` one;
+    this keeps the two layers distinguishable from the directory name alone.
+    """
+    name = Path(output_dir).name
+    if smoke and name.startswith("strategy_validation_"):
+        raise RuntimeError("smoke research output must not use a promotion directory")
+    if not smoke and name.startswith("research_smoke_"):
+        raise RuntimeError("formal validation output must not use a research_smoke directory")
+
+
 def run_validation(args: argparse.Namespace) -> Path:
     if not args.smoke:
         if not getattr(args, "account_contract", None):
@@ -1107,8 +1121,12 @@ def run_validation(args: argparse.Namespace) -> Path:
     production_config_path = Path("config.yaml")
     production_config_hash_before = sha256_file(production_config_path) if production_config_path.exists() else None
     start, end = default_window(args)
-    run_label = datetime.now(timezone.utc).strftime("strategy_validation_%Y%m%dT%H%M%SZ") + ("_smoke" if args.smoke else "")
+    if args.smoke:
+        run_label = "research_smoke_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    else:
+        run_label = "strategy_validation_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_dir = Path(args.reports_dir) / run_label
+    ensure_research_output_dir(output_dir, smoke=bool(args.smoke))
     output_dir.mkdir(parents=True, exist_ok=False)
     args._account_output_dir = str(output_dir)
     if getattr(args, "account_contract", None):
@@ -1290,6 +1308,8 @@ def run_validation(args: argparse.Namespace) -> Path:
         "coverage_semantics": COVERAGE_SEMANTICS,
         "coverage_semantics_authority": COVERAGE_SEMANTICS_AUTHORITY,
         "coverage_semantics_note": COVERAGE_SEMANTICS_NOTE,
+        "l0_smoke": bool(args.smoke),
+        "output_kind": "research_smoke" if args.smoke else "formal_validation",
         "account_verified": bool(not fold_metrics.empty and
                                   all(account_evidence_valid(row) for row in fold_metrics.to_dict("records"))),
         "prior_report": getattr(args, "_prior_report", None),

@@ -93,7 +93,7 @@ class ValidationAccountingMetadataTest(unittest.TestCase):
                  patch.object(backtest, "ProjectSignalEngine", OneShortSignal), \
                  contextlib.redirect_stdout(io.StringIO()):
                 validation.main()
-            manifest = json.loads(next(root.glob("strategy_validation_*/manifest.json")).read_text())
+            manifest = json.loads(next(root.glob("research_smoke_*/manifest.json")).read_text())
             metadata = manifest.get("execution_metadata", {})
             self.assertEqual(metadata.get("return_model"), "linear_usdm_v1")
             self.assertEqual(metadata.get("holding_limit_convention"), "entry_bar_is_first")
@@ -103,6 +103,8 @@ class ValidationAccountingMetadataTest(unittest.TestCase):
             self.assertEqual(metadata.get("execution_scope"), "multi_symbol_signal_validation")
             self.assertEqual(manifest["arguments"].get("return_model"), "linear_usdm_v1")
             self.assertEqual(manifest["arguments"].get("holding_limit_convention"), "entry_bar_is_first")
+            self.assertTrue(manifest["l0_smoke"])
+            self.assertEqual(manifest["output_kind"], "research_smoke")
 
     def resume_args(self, manifest):
         return resume.report_runtime_args(manifest, argparse.Namespace(
