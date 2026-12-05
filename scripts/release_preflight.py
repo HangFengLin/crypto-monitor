@@ -56,6 +56,24 @@ REQUIRED_ENTRIES: dict[str, tuple[str, ...]] = {
 }
 BASELINE_FIELDS = ("image_id", "code_fingerprint")
 
+PROVENANCE_KINDS = ("git_checkout", "export_directory")
+GENERATED_POLICIES = ("hashed", "rebuilt_from_verified_source")
+TEMPLATE_RECORD_STATUSES = ("TEMPLATE_UNFILLED", "TEMPLATE", "PLACEHOLDER")
+# Top-level fields a manifest must actually carry before it can be used as evidence.
+MANIFEST_EVIDENCE_FIELDS = (
+    "source_commit",
+    "image_id",
+    "image_created",
+    "code_fingerprint",
+    "dependency_lock_path",
+    "dependency_lock_sha256",
+    "compose_project",
+    "compose_service",
+    "compose_config_hash",
+    "override_path",
+    "override_sha256",
+)
+
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -76,6 +94,8 @@ class Failure:
 class PreflightReport:
     failures: list[Failure] = field(default_factory=list)
     checks: list[str] = field(default_factory=list)
+    verified_paths: list[str] = field(default_factory=list)
+    generated_paths: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -84,12 +104,22 @@ class PreflightReport:
     def fail(self, code: str, message: str) -> None:
         self.failures.append(Failure(code=code, message=message))
 
+    def _scope_lines(self) -> list[str]:
+        lines = [f"  content-verified paths: {sorted(set(self.verified_paths))}"]
+        lines.append(f"  generated/excluded paths (NOT content-verified): {sorted(set(self.generated_paths))}")
+        lines.append("  NOTE: a passing preflight is not release authorization; deploy_vps.sh has no built-in gate,")
+        lines.append("        so the release gate is still procedural and remains a release blocker.")
+        return lines
+
     def render(self) -> str:
         if self.ok:
-            return "release preflight: OK\n" + "".join(f"  checked: {item}\n" for item in self.checks)
+            return ("release preflight: OK\n"
+                    + "".join(f"  checked: {item}\n" for item in self.checks)
+                    + "\n".join(self._scope_lines()) + "\n")
         lines = ["release preflight: FAILED (stop; do not rebuild or overwrite source)"]
         for failure in self.failures:
             lines.append(f"  [{failure.code}] {failure.message}")
+        lines.extend(self._scope_lines())
         return "\n".join(lines) + "\n"
 
 
@@ -123,6 +153,43 @@ def _sha256_file(path: Path) -> str:
 def _git(repo: Path, *args: str) -> tuple[int, str]:
     result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
     return result.returncode, (result.stdout or result.stderr).strip()
+
+
+def _git_bytes(repo: Path, *args: str) -> tuple[int, bytes]:
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    return result.returncode, result.stdout
+
+
+def _relative_to_context(context: Path, raw: str) -> str | None:
+    path = Path(raw)
+    if not path.is_absolute():
+        return path.as_posix()
+    try:
+        return path.resolve().relative_to(context.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def _under_any(relative: str, prefixes) -> bool:
+    return any(relative == prefix or relative.startswith(prefix + "/") for prefix in prefixes)
+
+
+def _declared_input_paths(intent: dict[str, Any], mode: str, generated: set[str]) -> list[str]:
+    """Every build input that must be content-verified, excluding declared generated products."""
+    raw: list[str] = list(REQUIRED_ENTRIES.get(mode, ()))
+    for label in ("dependency_lock", "override"):
+        declared = _mapping(intent.get(label)).get("path")
+        if isinstance(declared, str) and declared.strip():
+            raw.append(declared)
+    raw.extend(_recover_file_entries(_mapping(intent.get("compose")).get("files")))
+    context = intent.get("build_context")
+    ordered: list[str] = []
+    for item in raw:
+        relative = _relative_to_context(Path(str(_mapping(context).get("path", "."))), item)
+        if relative is None or _under_any(relative, generated) or relative in ordered:
+            continue
+        ordered.append(relative)
+    return ordered
 
 
 def _dockerignore_matches(pattern: str, entry: str) -> bool:
@@ -239,12 +306,245 @@ def _check_build_context(intent: dict[str, Any], repo_root: Path, report: Prefli
             report.fail("build_context_dockerignore_excludes_required_entry",
                         f"build context {context} .dockerignore excludes required entry {entry!r}")
     report.checks.append(f"build context {context} carries the {mode} entries")
-
-    _check_provenance(context, str(intent.get("source_commit", "")), report)
     return context
 
 
-def _check_provenance(context: Path, source_commit: str, report: PreflightReport) -> None:
+def _check_generated(provenance: dict[str, Any], context: Path, report: PreflightReport) -> set[str]:
+    """Validate the generated-product allowlist and return the declared prefixes."""
+    prefixes: set[str] = set()
+    declared = provenance.get("generated")
+    if declared is None:
+        return prefixes
+    if not isinstance(declared, list):
+        report.fail("build_context_generated_invalid",
+                    f"build_context.provenance.generated must be a list, got {type(declared).__name__}")
+        return prefixes
+    for item in declared:
+        if not isinstance(item, dict):
+            report.fail("build_context_generated_invalid", f"generated entry must be an object, got {item!r}")
+            continue
+        raw_path = item.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            report.fail("build_context_generated_invalid",
+                        f"generated entry needs a non-empty path, got {raw_path!r}")
+            continue
+        prefix = Path(raw_path.strip()).as_posix()
+        policy = item.get("policy")
+        if policy not in GENERATED_POLICIES:
+            report.fail("build_context_generated_invalid",
+                        f"generated {prefix!r} policy must be one of {list(GENERATED_POLICIES)}, got {policy!r}")
+            continue
+        prefixes.add(prefix)
+        target = context / prefix
+        if not target.exists():
+            # A declared product that was not built must not fail; only its declaration shape matters.
+            continue
+        if not target.is_dir():
+            report.fail("build_context_generated_invalid",
+                        f"generated {prefix!r} must be a directory, got {target}")
+            continue
+        files = item.get("files")
+        if policy == "hashed" and (not isinstance(files, dict) or not files):
+            report.fail("build_context_generated_invalid",
+                        f"generated {prefix!r} with policy 'hashed' requires a non-empty files map")
+            continue
+        if policy == "rebuilt_from_verified_source":
+            for name in ("build_command", "unverified"):
+                value = item.get(name)
+                if not isinstance(value, str) or not value.strip():
+                    report.fail("build_context_generated_invalid",
+                                f"generated {prefix!r} with policy 'rebuilt_from_verified_source' requires a "
+                                f"non-empty {name}")
+            if files is not None and not isinstance(files, dict):
+                report.fail("build_context_generated_invalid",
+                            f"generated {prefix!r} files must be an object when present")
+                continue
+            if files is None:
+                continue
+        actual = sorted(path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file())
+        declared_map: dict[str, str] = {}
+        for key, value in files.items():
+            if (not isinstance(key, str) or not key.strip()
+                    or not isinstance(value, str) or not SHA256_HEX.match(value)):
+                report.fail("build_context_generated_invalid",
+                            f"generated {prefix!r} files entries must map a path to a 64-character sha256, "
+                            f"got {key!r}: {value!r}")
+                continue
+            declared_map[Path(key).as_posix()] = value
+        missing = sorted(set(declared_map) - set(actual))
+        if missing:
+            report.fail("build_context_generated_missing_file",
+                        f"generated {prefix!r} declares files that are absent: {missing}")
+        undeclared = sorted(set(actual) - set(declared_map))
+        if undeclared:
+            report.fail("build_context_generated_undeclared_file",
+                        f"generated {prefix!r} contains undeclared files: {undeclared}")
+        for key in sorted(set(declared_map) & set(actual)):
+            digest = _sha256_file(target / key)
+            if digest != declared_map[key]:
+                report.fail("build_context_generated_sha256_mismatch",
+                            f"generated {prefix}/{key} has sha256 {digest} but the intent declares "
+                            f"{declared_map[key]}")
+    return prefixes
+
+
+def _check_declared_files(provenance: dict[str, Any], context: Path, report: PreflightReport) -> set[str]:
+    declared = provenance.get("declared_files")
+    if declared is None:
+        return set()
+    if not isinstance(declared, dict):
+        report.fail("build_context_declared_files_invalid",
+                    f"build_context.provenance.declared_files must be an object, got {type(declared).__name__}")
+        return set()
+    names: set[str] = set()
+    for key, value in declared.items():
+        if (not isinstance(key, str) or not key.strip()
+                or not isinstance(value, str) or not SHA256_HEX.match(value)):
+            report.fail("build_context_declared_files_invalid",
+                        f"declared_files entries must map a path to a 64-character sha256, got {key!r}: {value!r}")
+            continue
+        relative = Path(key).as_posix()
+        names.add(relative)
+        target = context / relative
+        if not target.is_file():
+            report.fail("build_context_declared_file_mismatch",
+                        f"declared_files declares {relative!r} which is not a regular file in the build context")
+            continue
+        digest = _sha256_file(target)
+        if digest != value:
+            report.fail("build_context_declared_file_mismatch",
+                        f"declared file {relative!r} has sha256 {digest} but the intent declares {value}")
+    return names
+
+
+def _check_git_checkout(context: Path, repo_root: Path, source_commit: str, inputs: list[str],
+                        generated: set[str], declared_files: set[str], report: PreflightReport) -> None:
+    code, inside = _git(context, "rev-parse", "--is-inside-work-tree")
+    if code != 0 or inside != "true":
+        report.fail("build_context_provenance_unverified",
+                    f"build context {context} is not inside a git work tree, so a git_checkout provenance "
+                    "cannot be verified offline")
+        return
+    code, head = _git(context, "rev-parse", "HEAD")
+    if code != 0 or head != source_commit:
+        report.fail("build_context_revision_mismatch",
+                    f"build context {context} is a git checkout at {head!r} but the release intent requires "
+                    f"{source_commit!r}")
+        return
+    # --no-optional-locks keeps the check read-only: git must not refresh the index.
+    result = subprocess.run(["git", "--no-optional-locks", "-C", str(context), "status", "--porcelain", "-uall"],
+                           capture_output=True, text=True)
+    code, status = result.returncode, (result.stdout or result.stderr).strip()
+    if code != 0:
+        report.fail("build_context_status_unreadable",
+                    f"build context {context} git status could not be read: {status}")
+    else:
+        offenders: set[str] = set()
+        for line in status.splitlines():
+            entry = line[3:] if len(line) > 3 else line
+            entry = entry.split(" -> ")[-1].strip().strip('"').rstrip("/")
+            if not entry or _under_any(entry, generated) or entry in declared_files:
+                continue
+            offenders.add(entry)
+        if offenders:
+            report.fail("build_context_dirty",
+                        f"build context {context} has uncommitted or undeclared paths: {sorted(offenders)}; "
+                        "a clean HEAD is not proof that every build input is verified")
+    for relative in inputs:
+        path = context / relative
+        if not path.is_file():
+            report.fail("build_context_undeclared_input",
+                        f"build input {relative!r} is not a regular file in the build context; declare it as a "
+                        "generated product or remove it")
+            continue
+        code, _ = _git(repo_root, "cat-file", "-e", f"{source_commit}:{relative}")
+        if code != 0:
+            report.fail("build_context_undeclared_input",
+                        f"build input {relative!r} is not present in source_commit {source_commit}; declare it "
+                        "as a generated product or remove it")
+            continue
+        code, blob = _git_bytes(repo_root, "show", f"{source_commit}:{relative}")
+        if code != 0:
+            report.fail("build_context_content_unreadable",
+                        f"build input {relative!r} could not be read from source_commit {source_commit}")
+            continue
+        if blob != path.read_bytes():
+            report.fail("build_context_content_mismatch",
+                        f"build input {relative!r} in {context} differs from {source_commit}:{relative}")
+            continue
+        report.verified_paths.append(relative)
+
+
+def _check_export_directory(context: Path, provenance: dict[str, Any], source_commit: str,
+                            inputs: list[str], report: PreflightReport) -> None:
+    manifest = _require_object(provenance, "content_manifest",
+                               "build_context.provenance.content_manifest", report)
+    if manifest is None:
+        return
+    raw_path = _require(manifest, "path", "build_context.provenance.content_manifest.path", report)
+    if raw_path is None:
+        return
+    path = _resolve_inside_context(context, str(raw_path), "build_context_content_manifest", report)
+    if path is None:
+        return
+    try:
+        payload = _mapping(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        report.fail("build_context_content_manifest_unreadable",
+                    f"content manifest {path} is not readable JSON")
+        return
+    if payload.get("source_commit") != source_commit:
+        report.fail("build_context_content_manifest_source_mismatch",
+                    f"content manifest {path} declares source_commit {payload.get('source_commit')!r} but the "
+                    f"release intent requires {source_commit!r}")
+    files = payload.get("files")
+    if not isinstance(files, dict) or not files:
+        report.fail("build_context_content_manifest_invalid",
+                    f"content manifest {path} files must be a non-empty object of path to sha256")
+        return
+    declared: dict[str, str] = {}
+    for key, value in files.items():
+        if (not isinstance(key, str) or not key.strip()
+                or not isinstance(value, str) or not SHA256_HEX.match(value)):
+            report.fail("build_context_content_manifest_invalid",
+                        f"content manifest {path} entries must map a path to a 64-character sha256, "
+                        f"got {key!r}: {value!r}")
+            continue
+        declared[Path(key).as_posix()] = value
+    missing = sorted(set(inputs) - set(declared))
+    if missing:
+        report.fail("build_context_content_manifest_incomplete",
+                    f"content manifest {path} does not cover build inputs: {missing}")
+    for relative in sorted(declared):
+        target = context / relative
+        if not target.is_file():
+            report.fail("build_context_content_manifest_mismatch",
+                        f"content manifest {path} declares {relative!r} which is not a regular file in the "
+                        "build context")
+            continue
+        digest = _sha256_file(target)
+        if digest != declared[relative]:
+            report.fail("build_context_content_manifest_mismatch",
+                        f"content manifest {path} declares {relative!r} sha256 {declared[relative]} but the "
+                        f"build context has {digest}")
+            continue
+        report.verified_paths.append(relative)
+
+
+def _check_provenance(intent: dict[str, Any], context: Path | None, repo_root: Path,
+                      report: PreflightReport) -> None:
+    build_context = _mapping(intent.get("build_context"))
+    provenance = _require_object(build_context, "provenance", "build_context.provenance", report)
+    if provenance is None or context is None:
+        return
+    kind = _require(provenance, "kind", "build_context.provenance.kind", report)
+    if kind is None:
+        return
+    if kind not in PROVENANCE_KINDS:
+        report.fail("build_context_provenance_kind_unsupported",
+                    f"build_context.provenance.kind must be one of {list(PROVENANCE_KINDS)}, got {kind!r}")
+        return
+    source_commit = str(intent.get("source_commit", ""))
     revision_file = context / ".codex-source-revision.json"
     if revision_file.exists():
         try:
@@ -252,26 +552,49 @@ def _check_provenance(context: Path, source_commit: str, report: PreflightReport
         except (OSError, ValueError):
             report.fail("build_context_revision_unreadable",
                         f"build context {context} has an unreadable .codex-source-revision.json")
-            return
-        if declared != source_commit:
-            report.fail("build_context_revision_mismatch",
-                        f"build context {context} declares source revision {declared!r} but the release intent "
-                        f"requires {source_commit!r}; this context is not a verified copy of the candidate")
-            return
-        report.checks.append("build context provenance matches the declared source revision")
-        return
-    if (context / ".git").exists():
-        code, head = _git(context, "rev-parse", "HEAD")
-        if code == 0 and head == source_commit:
-            report.checks.append("build context git HEAD matches the declared source revision")
-            return
-        report.fail("build_context_revision_mismatch",
-                    f"build context {context} is a git checkout at {head!r} but the release intent requires "
-                    f"{source_commit!r}")
-        return
-    report.fail("build_context_provenance_unverified",
-                f"build context {context} has no .codex-source-revision.json and no git checkout; its source "
-                "revision cannot be verified offline")
+        else:
+            if declared != source_commit:
+                report.fail("build_context_revision_mismatch",
+                            f"build context {context} declares source revision {declared!r} but the release "
+                            f"intent requires {source_commit!r}; this context is not a verified copy of the "
+                            "candidate")
+
+    generated = _check_generated(provenance, context, report)
+    for prefix in sorted(generated):
+        report.generated_paths.append(prefix)
+    declared_files = _check_declared_files(provenance, context, report)
+    mode = str(build_context.get("mode", ""))
+    inputs = _declared_input_paths(intent, mode, generated)
+
+    if kind == "git_checkout":
+        _check_git_checkout(context, repo_root, source_commit, inputs, generated, declared_files, report)
+    else:
+        _check_export_directory(context, provenance, source_commit, inputs, report)
+    report.checks.append(f"build context provenance verified as {kind}")
+
+
+def _resolve_inside_context(context: Path, raw_path: str, label: str, report: PreflightReport) -> Path | None:
+    """Resolve a declared context-relative file without ever following a link out of the context."""
+    path = Path(raw_path)
+    if not path.is_absolute():
+        path = context / path
+    if path.is_symlink():
+        report.fail(f"{label}_symlink_forbidden",
+                    f"{label}.path is a symbolic link and is refused: {path}")
+        return None
+    if not path.exists():
+        report.fail(f"{label}_missing", f"{label}.path is not a file in the build context: {path}")
+        return None
+    if not path.is_file():
+        report.fail(f"{label}_missing", f"{label}.path is not a regular file in the build context: {path}")
+        return None
+    root = context.resolve()
+    resolved = path.resolve()
+    if resolved != root and root not in resolved.parents:
+        report.fail(f"{label}_outside_build_context",
+                    f"{label}.path resolves to {resolved}, which is outside the build context {root}")
+        return None
+    return path
 
 
 def _check_hashed_file(container: Any, label: str, context: Path | None, report: PreflightReport) -> None:
@@ -283,11 +606,8 @@ def _check_hashed_file(container: Any, label: str, context: Path | None, report:
         return
     if context is None:
         return
-    path = Path(str(raw_path))
-    if not path.is_absolute():
-        path = context / path
-    if not path.is_file():
-        report.fail(f"{label}_missing", f"{label}.path is not a file in the build context: {path}")
+    path = _resolve_inside_context(context, str(raw_path), label, report)
+    if path is None:
         return
     if not isinstance(declared, str) or not SHA256_HEX.match(declared):
         report.fail(f"{label}_sha256_invalid",
@@ -301,13 +621,73 @@ def _check_hashed_file(container: Any, label: str, context: Path | None, report:
     report.checks.append(f"{label} {path} matches its declared sha256")
 
 
+def _recover_file_entries(files: Any) -> list[str]:
+    """Recover every string entry a type-invalid ``compose.files`` still carries, for diagnostics only."""
+    if isinstance(files, list):
+        candidates: list[Any] = list(files)
+    elif isinstance(files, str):
+        candidates = [files]
+    elif isinstance(files, dict):
+        candidates = list(files.values())
+    else:
+        candidates = []
+    return [item for item in candidates if isinstance(item, str) and item.strip()]
+
+
+def _check_compose_files(compose: dict[str, Any], report: PreflightReport) -> list[str]:
+    """Validate ``compose.files`` strictly and return the entries that can still be analysed."""
+    if "files" not in compose:
+        report.fail("missing_field", "missing required field: compose.files")
+        return []
+    files = compose["files"]
+    if not isinstance(files, list):
+        report.fail("compose_files_not_a_list",
+                    f"compose.files must be a non-empty list[str], got {type(files).__name__}: {files!r}")
+        return _recover_file_entries(files)
+    if not files:
+        report.fail("compose_files_empty", "compose.files must be a non-empty list[str], got an empty list")
+        return []
+    for item in files:
+        if not isinstance(item, str) or not item.strip():
+            report.fail("compose_files_entry_not_string",
+                        f"compose.files entries must be non-empty strings, got {item!r}")
+    return _recover_file_entries(files)
+
+
+def _check_expected_volumes(compose: dict[str, Any], report: PreflightReport) -> list[str] | None:
+    """Validate ``compose.expected_volumes`` strictly; return the normalised list or None when unusable."""
+    if "expected_volumes" not in compose or compose["expected_volumes"] is None:
+        report.fail("compose_expected_volumes_missing",
+                    "compose.expected_volumes is required and must be a non-empty list[str]")
+        return None
+    expected = compose["expected_volumes"]
+    if not isinstance(expected, list):
+        report.fail("compose_expected_volumes_not_a_list",
+                    f"compose.expected_volumes must be a non-empty list[str], got {type(expected).__name__}")
+        return None
+    if not expected:
+        report.fail("compose_expected_volumes_empty",
+                    "compose.expected_volumes must be a non-empty list[str], got an empty list")
+        return None
+    normalized: list[str] = []
+    for item in expected:
+        if not isinstance(item, str) or not item.strip():
+            report.fail("compose_expected_volumes_entry_not_string",
+                        f"compose.expected_volumes entries must be non-empty strings, got {item!r}")
+            continue
+        normalized.append(item.strip())
+    return normalized
+
+
 def _check_compose(intent: dict[str, Any], context: Path | None, report: PreflightReport) -> None:
     compose = _require_object(intent, "compose", "compose", report)
     if compose is None:
         return
     project = _require(compose, "project", "compose.project", report)
     service = _require(compose, "service", "compose.service", report)
-    files = _require(compose, "files", "compose.files", report)
+    # Type errors must never short-circuit the remaining checks; collect everything and report together.
+    entries = _check_compose_files(compose, report)
+    expected_volumes = _check_expected_volumes(compose, report)
     if project is not None and project != ALLOWED_COMPOSE_PROJECT:
         report.fail("compose_project_not_allowed",
                     f"compose.project must be {ALLOWED_COMPOSE_PROJECT!r}; {project!r} is refused "
@@ -315,14 +695,12 @@ def _check_compose(intent: dict[str, Any], context: Path | None, report: Preflig
     if service is not None and service != ALLOWED_COMPOSE_SERVICE:
         report.fail("compose_service_not_allowed",
                     f"compose.service must be {ALLOWED_COMPOSE_SERVICE!r}; {service!r} is refused")
-    if project != ALLOWED_COMPOSE_PROJECT or service != ALLOWED_COMPOSE_SERVICE or context is None:
-        return
-    if not isinstance(files, list):
+    if context is None:
         return
 
     loaded: list[dict[str, Any]] = []
-    for raw in files:
-        relative = Path(str(raw)).as_posix()
+    for raw in entries:
+        relative = Path(raw).as_posix()
         if relative in FORBIDDEN_COMPOSE_FILES or relative.endswith("jindan-v1/compose.yml"):
             report.fail("compose_file_forbidden",
                         f"compose.files must not include the collector project file {relative!r}")
@@ -358,14 +736,11 @@ def _check_compose(intent: dict[str, Any], context: Path | None, report: Preflig
             report.fail("compose_source_mount_forbidden",
                         f"compose service {service!r} mounts repository source into the container: {normalized!r}")
 
-    expected_volumes = compose.get("expected_volumes")
-    if expected_volumes is not None:
-        if not isinstance(expected_volumes, list):
-            report.fail("compose_expected_volumes_invalid", "compose.expected_volumes must be a list")
-        elif sorted(str(item) for item in expected_volumes) != sorted(actual_volumes):
+    if expected_volumes:
+        if sorted(expected_volumes) != sorted(actual_volumes):
             report.fail("compose_volumes_mismatch",
                         f"compose service {service!r} declares volumes {sorted(actual_volumes)} but the intent "
-                        f"expects {sorted(str(item) for item in expected_volumes)}")
+                        f"expects {sorted(expected_volumes)}")
     report.checks.append(f"compose project {project!r} service {service!r} verified offline")
 
 
@@ -436,6 +811,20 @@ def _check_manifest(intent: dict[str, Any], repo_root: Path, report: PreflightRe
     except (OSError, ValueError):
         report.fail("manifest_unreadable", f"manifest {path} is not readable JSON")
         return
+    status = payload.get("record_status")
+    if not isinstance(status, str) or not status.strip():
+        report.fail("manifest_record_status_missing",
+                    f"manifest {path} must declare a non-empty record_status; a template or placeholder record "
+                    "cannot be used as evidence")
+    elif status.strip().upper() in TEMPLATE_RECORD_STATUSES:
+        report.fail("manifest_template_not_evidence",
+                    f"manifest {path} has record_status {status!r}; a template or placeholder record cannot be "
+                    "used as evidence. Fill a candidate record with observed values instead.")
+    empty = [name for name in MANIFEST_EVIDENCE_FIELDS if payload.get(name) in (None, "")]
+    if empty:
+        report.fail("manifest_required_field_null",
+                    f"manifest {path} has null or empty evidence fields {empty}; fill them with observed values "
+                    "or use a different record. Never invent a value for a field that cannot be proven.")
     if payload.get("source_commit") != intent.get("source_commit"):
         report.fail("manifest_source_mismatch",
                     f"manifest {path} records source_commit {payload.get('source_commit')!r} but the intent "
@@ -475,6 +864,7 @@ def run_preflight(intent: Any, *, repo_root: Path | str) -> PreflightReport:
     _check_hashed_file(_require_object(intent, "override", "override", report),
                        "override", context, report)
     _check_compose(intent, context, report)
+    _check_provenance(intent, context, root, report)
     _check_baselines(intent, report)
     _check_candidate(intent, report)
     _check_manifest(intent, root, report)
