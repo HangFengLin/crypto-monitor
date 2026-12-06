@@ -244,7 +244,7 @@ bootstrap 区间，以及候选间比较的 BH-FDR 0.10 校正。最终 20% 测�
 ## 预检 / 进度产物
 
 刀1（上市/折窗预检）与刀2（逐折增量落盘）只加速信息传递，**不改晋级门槛、合同、
-资金费、C 语义或折窗跳过语义**。刀3（`--resume-dir` 断点续跑）不在本层实现。
+资金费、C 语义或折窗跳过语义**。刀3（`--resume-dir` 断点续跑）见下一节。
 
 ### 刀1 预检顺序
 
@@ -272,16 +272,63 @@ bootstrap 区间，以及候选间比较的 BH-FDR 0.10 校正。最终 20% 测�
 
 `run_progress.json` 在每个 candidate × fold 完成时原子刷新（临时文件 + `os.replace`），
 字段含 `phase`（`evaluating|finalizing|failed|done`）、`promotion_authority`（**恒为
-false**）、`current_fold`、`completed_folds`、`elapsed_sec`、`skips.not_yet_listed`、
-`last_error`、`updated_at`。增量 CSV / `run_progress` **禁止**写入 `passed` /
-`promote` / 晋级布尔。
+false**）、`identity`、`completed_units`、`current_fold`、`completed_folds`（仅汇总）、
+`elapsed_sec`、`skips.not_yet_listed`、`last_error`、`updated_at`。增量 CSV /
+`run_progress` **禁止**写入 `passed` / `promote` / 晋级布尔。
 
 读者判定「可谈晋级权威」的充要条件 = 终局 `manifest.json` 存在 **且**
 `run_progress.phase == "done"`。`phase=failed` 即使有部分 CSV 也不算通过。
 
-## 数据源失败后的断点续跑
+## 断点续跑（刀3 `--resume-dir`）
 
-如果官方端点限流或单个归档路径失败，先保留原报告目录，再运行：
+同目录按 `completed_units`（candidate×fold）续跑未完成评估，写回原报告 PATH，
+禁止另开新 stamp 目录。正式与 smoke 均支持；正式仍禁 `--skip-okx`。
+
+```bash
+python3 strategy_validation.py \
+  --account-contract experiments/account_contract.json \
+  --universe-snapshot <原快照> \
+  --resume-dir reports/strategy_validation_<时间戳>Z
+# 或经 tools/validation_runner.py / scripts/run_validation_local.sh 透传同一旗标
+```
+
+冷启动首次写 `run_progress.json` 即带 `identity`（universe / contract / funding digest /
+window / seed / coverage_semantics / code_fingerprint / experiment_registry_id）与
+`completed_units`。每个 candidate×fold 成功落盘后原子更新 `completed_units`；
+`completed_folds` 仅在该折全部应付 candidate 完成后汇总，**不得**用于跳过判定。
+
+跳过权威 = `completed_units` ∩（`fold_metrics.csv` 与 `scoring_coverage.csv` 对应行存在且可解析）。
+progress 有 unit 但 CSV 缺行/不可解析 → 该 unit **重做**并打日志，不整目录硬拒。
+续跑前重算 identity 全等比对；任一不等 → 非 0，点名冲突键，**不删**已有进度。
+
+| 情况 | 行为 |
+|------|------|
+| 终局 `manifest.json` 且 `phase==done` | 非 0，stderr 含「已完成，无需续跑」 |
+| 无 `run_progress.json` | 硬拒 |
+| 刀2-only 旧 progress（有 `completed_folds`、无 `completed_units`） | 硬拒；请用整包重放开新目录或等带 units 的新冷启动中断后再续 |
+| `phase==failed` | 允许续跑：phase 写回 `evaluating`，从第一个未通过交集校验的 unit 起跑 |
+| 完整 preflight 且 identity 匹配、`would_reject==0` | 跳过重预检 |
+| identity 不匹配 | 硬拒，不重预检、不删进度 |
+| 仅 preflight 缺失/损坏但 identity 匹配 | 重跑预检；`would_reject>0` 仍阻断（正式） |
+| 同 PATH 已有活进程锁 | 硬拒，禁止双写 |
+
+中途 `promotion_authority` 仍恒 false；仅终局 manifest ∧ `phase=done` 可谈晋级权威。
+经 runner 带 `experiment_registry_id` 的原 run，续跑必须同 id；裸调续跑保持
+`registry_missing`，不得借续跑补登变正式。
+
+### 与整包重放工具对照
+
+| | 刀3 `--resume-dir` | `resume_strategy_validation.py` |
+|--|-------------------|----------------------------------|
+| 目录 | **同一**未完成报告目录 | **新**报告目录 |
+| 输入 | 含 `completed_units` 的 progress + 冻结 experiments | 冻结输入整包再跑 |
+| 跳过 | 已校验的 candidate×fold | 通常不跳折（整评估重来） |
+| 旧刀2-only 目录 | **硬拒** | 可用（开新树） |
+
+## 数据源失败后的整包重放（新目录）
+
+如果官方端点限流或单个归档路径失败，或目录只有刀2-only 旧 progress、无法用刀3 续跑，
+先保留原报告目录，再运行：
 
 ```bash
 python3 resume_strategy_validation.py \
@@ -291,7 +338,7 @@ python3 resume_strategy_validation.py \
   --cache-dir runtime/backtest-data
 ```
 
-恢复入口保留旧报告，在其目录之外建立新报告。它校验原生产配置、候选注册表、基线、
+该入口保留旧报告，在其目录之外建立**新**报告。它校验原生产配置、候选注册表、基线、
 品种快照及哈希后，使用原区间和候选重新执行完整账户回放；旧逐笔 CSV 不能恢复账户
 浮亏、资金约束或资金费。原实验已有账户合同的，必须提供同一 SHA 的合同；改变风险
 或成本属于新实验，不能伪装为断点恢复。仅有旧逐笔诊断的线性实验需要新显式账户协议，
@@ -299,6 +346,7 @@ python3 resume_strategy_validation.py \
 
 重放已经看过的历史区间仍是已曝光样本；更换目录、修复代码或重建账户不会使它成为
 未见过的样本外数据。缺失任一冻结品种或完整资金费来源，程序硬失败并保留阻塞原因。
+**不要**把本工具与刀3 `--resume-dir` 混用或改名冒充。
 
 ## L0 研究/冒烟层
 

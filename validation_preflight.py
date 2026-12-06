@@ -153,21 +153,64 @@ def write_run_progress(
     elapsed_sec: float,
     skips_not_yet_listed: int,
     last_error: str | None = None,
+    identity: dict[str, Any] | None = None,
+    completed_units: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Atomically refresh ``run_progress.json``. ``promotion_authority`` is always false."""
+    """Atomically refresh ``run_progress.json``. ``promotion_authority`` is always false.
+
+    Knife3: ``identity`` and ``completed_units`` are part of the progress contract.
+    When omitted, previous values on disk are preserved (cold start must pass them
+    explicitly on the first write). ``completed_folds`` remains a summary only and
+    must not be used as skip authority.
+    """
     if phase not in PROGRESS_PHASES:
         raise ValueError(f"unsupported run_progress phase: {phase}")
-    payload = {
+    previous: dict[str, Any] = {}
+    progress_path = output_dir / "run_progress.json"
+    if progress_path.exists():
+        try:
+            loaded = json.loads(progress_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                previous = loaded
+        except (OSError, json.JSONDecodeError):
+            previous = {}
+
+    if identity is None and isinstance(previous.get("identity"), dict):
+        identity = previous["identity"]
+    if completed_units is None:
+        if "completed_units" in previous and isinstance(previous.get("completed_units"), list):
+            completed_units = previous["completed_units"]
+        else:
+            completed_units = []
+
+    # Stable sort + dedupe for completed_units.
+    normalized_units: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in completed_units:
+        if not isinstance(item, dict):
+            continue
+        candidate = str(item.get("candidate", "")).strip()
+        fold = str(item.get("fold", "")).strip()
+        if not candidate or not fold or (candidate, fold) in seen:
+            continue
+        seen.add((candidate, fold))
+        normalized_units.append({"candidate": candidate, "fold": fold})
+    normalized_units.sort(key=lambda row: (row["fold"], row["candidate"]))
+
+    payload: dict[str, Any] = {
         "phase": phase,
         "promotion_authority": False,
         "current_fold": current_fold,
         "completed_folds": list(completed_folds),
+        "completed_units": normalized_units,
         "elapsed_sec": float(elapsed_sec),
         "skips": {"not_yet_listed": int(skips_not_yet_listed)},
         "last_error": last_error,
         "updated_at": utc_now_iso(),
     }
-    atomic_write_json(output_dir / "run_progress.json", payload)
+    if identity is not None:
+        payload["identity"] = identity
+    atomic_write_json(progress_path, payload)
     return payload
 
 
