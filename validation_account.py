@@ -21,6 +21,12 @@ from data_client import interval_ms
 from project_signal_backtest import SignalTrade, calculate_metrics
 from research_portfolio import _finite, _integer, replay_portfolio
 from strategy import ProjectSignalEngine, StrategyConfig
+from validation_preflight import (
+    classify_fold_symbol,
+    resolve_first_bar_ms,
+    scoring_coverage_ok,
+    skip_scoring_row,
+)
 
 SCOPE = "synchronized_linear_perpetual_account_v1"
 # Per-symbol scoring coverage starts at max(score_start, first real bar of that
@@ -243,14 +249,27 @@ def run_account_window(
     for symbol, rows in datasets.items():
         engine = ProjectSignalEngine(config)
         ready, seen = [], set()
+        # Shared classify / coverage helpers (B3): same objects as preflight.
+        first_bar = resolve_first_bar_ms(rows)
+        classification = classify_fold_symbol(first_bar, start, end)
+        if classification == "would_reject":
+            raise ValueError(f"missing_or_unparseable_first_bar: {symbol}")
+        if classification == "skip_not_yet_listed":
+            # PR#9: fold ends before listing; write an explicit skip audit row (B1).
+            if scoring_rows is not None:
+                scoring_rows.append(
+                    skip_scoring_row(
+                        exchange=exchange,
+                        symbol=symbol,
+                        score_end=end,
+                        coverage_semantics=COVERAGE_SEMANTICS,
+                    )
+                )
+            continue
+        assert first_bar is not None
         # A late listing scores from its own first real bar; a full-window symbol
         # keeps eff_start == score_start and therefore identical behaviour.
-        first_bar = min((int(bar["open_time"]) for bar in rows), default=start)
-        if first_bar >= end:
-            # The contract listed after this scoring window ended; it cannot
-            # trade here and has no scoring coverage to audit for this fold.
-            continue
-        eff_start = max(start, first_bar)
+        eff_start = max(start, int(first_bar))
         signal_inputs[symbol] = [bar for bar in rows if start - 250 * step <= int(bar["open_time"]) < end]
         for bar in signal_inputs[symbol]:
             time = int(bar["open_time"])
@@ -282,12 +301,7 @@ def run_account_window(
             signals[(symbol, setup)] = copy.deepcopy(signal)
         selected = [bar for bar in rows if eff_start <= int(bar["open_time"]) < end]
         expected_bars = (end - eff_start) // step
-        if (
-            not selected
-            or int(selected[0]["open_time"]) != eff_start
-            or int(selected[-1]["close_time"]) + 1 != end
-            or len(selected) * step != end - eff_start
-        ):
+        if not scoring_coverage_ok(eff_start, end, rows, step):
             raise ValueError(f"complete per-symbol scoring coverage required: {symbol} (from {eff_start})")
         preceding = [bar for bar in rows if int(bar["open_time"]) == eff_start - step]
         data[symbol] = preceding + selected
@@ -302,6 +316,7 @@ def run_account_window(
                     scoring_bars=len(selected),
                     scoring_missing_bars=expected_bars - len(selected),
                     coverage_semantics=COVERAGE_SEMANTICS,
+                    skip_reason="",
                 )
             )
     execution = dict(contract["execution"])
