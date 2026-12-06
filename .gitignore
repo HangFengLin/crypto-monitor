@@ -55,3 +55,6 @@ public/site/
 experiments/**
 !experiments/README.md
 !experiments/.gitkeep
+!experiments/registry/
+!experiments/registry/README.md
+!experiments/registry/schema.md

@@ -13,6 +13,7 @@ experiments/
   funding_evidence/binance/  # 每品种资金费原始证据（大文件，不入库）
   funding_evidence/okx/      # 同上（OKX，markPrice 按结算时刻 K 线开盘重建）
   load-validation.json       # load_contract/load_funding 验收输出（可选）
+  registry/                  # P1 实验登记簿模板（README + schema）；JSONL 本机不入库
 ```
 
 ## 权威身份
