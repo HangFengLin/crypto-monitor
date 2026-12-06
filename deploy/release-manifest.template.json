@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "record_kind": "crypto-project-release-manifest",
+  "record_status": "TEMPLATE_UNFILLED",
+  "fill_rule": "Every field below is null on purpose. Fill a field only with a value that was observed and can be re-checked; never infer a SHA, digest, hash or timestamp from a tag, a label, a filename or a memory. A field that cannot be proven stays null and is listed in unverified_scope with the reason and the evidence that would settle it.",
+  "source_commit": null,
+  "source_tree": null,
+  "source_repository": null,
+  "source_refs": [],
+  "image_id": null,
+  "image_repo_digests": [],
+  "image_labels": {},
+  "image_created": null,
+  "image_tags": [],
+  "code_fingerprint": null,
+  "key_file_sha256": {},
+  "build_time": null,
+  "build_environment": null,
+  "build_base_image": null,
+  "dependency_lock_path": null,
+  "dependency_lock_sha256": null,
+  "dependency_versions": {},
+  "compose_project": null,
+  "compose_service": null,
+  "compose_files": [],
+  "compose_config_hash": null,
+  "override_path": null,
+  "override_sha256": null,
+  "config_schema_version": null,
+  "state_schema_version": null,
+  "verified_scope": [],
+  "evidence_boundary_rule": "verified_scope lists only what was actually compared. A sampled or declared value never implies a whole-image conclusion; where evidence is insufficient, record the item under unverified_scope and write 'unverified' rather than a conclusion.",
+  "unverified_scope": [
+    {
+      "item": "image content outside the compared file set",
+      "reason": "Only the 50 .py files in the container /app root and 14 sampled non-.py files were compared against the source commit, plus the revision declared by the image label (a label declaration, not content proof) and the /api/health code_fingerprint. tests/, scripts/, sites/ sources, jindan_live/, locks/validation-* and the public/site build product were not compared file by file.",
+      "evidence_that_would_settle_it": "A full per-file hash manifest of the image contents compared against the same paths in the source commit."
+    },
+    {
+      "item": "public/site build product",
+      "reason": "public/site is a build product and cannot be compared byte for byte with git; only the index.html mtime 2026-11-18 13:01 UTC was observed.",
+      "evidence_that_would_settle_it": "The frontend build inputs, lockfile and build log that produced public/site, recorded with the release."
+    },
+    {
+      "item": "complete build provenance",
+      "reason": "The build context source, the build host and the build log are not obtainable. docker history did not show ARG; that is recorded as 'not obtainable' and is NOT proof that no build args were used.",
+      "evidence_that_would_settle_it": "The build invocation, its context origin, its host and its log retained with the release record."
+    },
+    {
+      "item": "repository digest",
+      "reason": "RepoDigests was empty on the inspected image. An empty RepoDigests is not evidence of local image corruption; the image ID plus an offline artifact are the recovery identifiers.",
+      "evidence_that_would_settle_it": "A pushed digest, or a docker save artifact whose sha256 is recorded here."
+    },
+    {
+      "item": "byte-level reproducibility",
+      "reason": "No rebuild was compared against the running image, so no claim of byte-identical rebuilds is made.",
+      "evidence_that_would_settle_it": "A rebuild from the recorded source and lock, hashed against the recorded image ID."
+    },
+    {
+      "item": "configuration and state schema versions",
+      "reason": "The persistent state is a set of JSON/JSONL files plus lock files; no schema version marker was read from them, and no state file content was inspected.",
+      "evidence_that_would_settle_it": "A read-only schema inventory of each state file, recorded with the release."
+    }
+  ],
+  "history": [
+    {
+      "recorded_at": "2026-12-05T13:20:00+08:00",
+      "record_status": "HISTORICAL_READ_ONLY_OBSERVATION",
+      "note": "Facts about the version that was running on the VPS when this candidate was prepared. They come from a read-only inspection, not from this candidate and not from any deployment performed here. They are kept as history and must not be copied into a new release record without re-observation.",
+      "evidence": "/Users/meta-lin/.orca/bots/bot-2/reports/crypto-monitor-20261205/verification-report-20261205-v2.md",
+      "evidence_sha256": "365b35916db7545e381660113525bebd4d5adf829c0a8d1ce5d988ec735383d9",
+      "evidence_lines": 188,
+      "evidence_note": "v2 supersedes v1 on evidence boundaries. v1 (verification-report-20261205.md) is kept as history for comparison only; its whole-image and tag-repointing wording is not adopted here.",
+      "source_commit": "c47a2423d1dd933139ae498e85254fb5dc1a6770",
+      "image_id": "sha256:1ef575f4673ec9fa29c479ec729e346431a231025e92f282ed08cd5857194f59",
+      "container_bound_image_id": "sha256:1ef575f4673ec9fa29c479ec729e346431a231025e92f282ed08cd5857194f59",
+      "container_image_reference": "crypto-project:jindan-v1-20261029",
+      "image_repo_digests": [],
+      "image_labels": {
+        "org.opencontainers.image.revision": "c47a2423d1dd933139ae498e85254fb5dc1a6770"
+      },
+      "image_label_note": "The revision label is a label declaration, not content proof.",
+      "image_created": "2026-11-18T21:01:32+08:00",
+      "image_tags": [
+        "crypto-project:jindan-v1-20261029",
+        "crypto-project:candidate-c47a242"
+      ],
+      "image_tag_note": "The tag name contains the date 20261029, which does not match Created 2026-11-18. That only shows the name cannot be used as a version basis; no claim is made that the tag was ever repointed.",
+      "code_fingerprint": "710415e47faec72b",
+      "dependency_lock_path": "locks/runtime-py311-linux-x86_64.txt",
+      "compose_project": "crypto-project",
+      "compose_service": "crypto-project",
+      "compose_files": [
+        "/opt/crypto-project/docker-compose.yml",
+        "/opt/crypto-project/deploy/jindan-v1/web-override.yml"
+      ],
+      "compose_config_hash": "b68ea75b38a7abb4e972744db99a99ca179210de2363422f67862126c917aa58",
+      "verified_scope": [
+        "the revision declared by the image label org.opencontainers.image.revision (a label declaration, not content proof)",
+        "the 50 .py files in the container /app root, sha256 equal to the same paths in c47a242, with none added and none missing",
+        "14 sampled non-.py files, sha256 equal to the same paths in c47a242",
+        "the live /api/health code_fingerprint, recomputed from 12 files whose inputs are all inside the compared set above"
+      ],
+      "unverified_scope": [
+        "every other path in the image, including tests/, scripts/, sites/ sources, jindan_live/ and locks/validation-*",
+        "all build products, including public/site, which cannot be compared byte for byte with git",
+        "complete build provenance: build context source, build host and build log are not obtainable, and docker history not showing ARG is recorded as 'not obtainable' rather than as proof that no build args were used",
+        "byte-level reproducibility",
+        "the host source copy at /opt/crypto-project, which declares revision 76a11693c24544e20fff3ce5ec4b5963db1e8cd9 and does not match the running image"
+      ],
+      "host_release_record": "none found on the host for this source commit or image ID"
+    }
+  ]
+}
