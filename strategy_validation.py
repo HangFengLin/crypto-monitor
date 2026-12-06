@@ -59,6 +59,21 @@ from validation_preflight import (
     run_coverage_preflight,
     write_run_progress,
 )
+from validation_resume import (
+    ResumeRejected,
+    RunDirectoryLock,
+    build_run_identity,
+    compare_identities,
+    emit_resume_rejection,
+    funding_digest_from_contract_path,
+    load_seed_state_from_csvs,
+    normalize_completed_units,
+    prepare_resume_directory,
+    preflight_reusable,
+    summarize_completed_folds,
+    unit_key,
+    verified_skip_units,
+)
 
 BINANCE_FUTURES_EXCHANGE_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_FUTURES_TICKERS = "https://fapi.binance.com/fapi/v1/ticker/24hr"
@@ -125,6 +140,15 @@ def parse_args() -> argparse.Namespace:
         "--experiment-registry-id",
         default=None,
         help="P1 experiment registry id from the unified runner; bare calls omit this and set registry_missing",
+    )
+    parser.add_argument(
+        "--resume-dir",
+        default=None,
+        help=(
+            "刀3：在同一未完成报告目录内按 completed_units 断点续跑（禁止另开新 stamp）。"
+            "与 resume_strategy_validation.py（整包重放到新目录）不同；"
+            "旧刀2-only progress（无 completed_units）硬拒。"
+        ),
     )
     return parser.parse_args()
 
@@ -711,12 +735,35 @@ def evaluate_validation_candidates(
     *,
     output_dir: Path | None = None,
     progress_started_at: float | None = None,
+    skip_units: set[tuple[str, str]] | None = None,
+    seed_metric_rows: list[dict[str, Any]] | None = None,
+    seed_trades_by_candidate: dict[str, list[dict[str, Any]]] | None = None,
+    seed_symbols_by_candidate: dict[str, list[pd.DataFrame]] | None = None,
+    seed_scoring_rows: list[dict[str, Any]] | None = None,
+    progress_identity: dict[str, Any] | None = None,
+    initial_completed_units: list[dict[str, str]] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, list[dict[str, Any]]], dict[str, pd.DataFrame], list[dict[str, Any]]]:
-    metric_rows: list[dict[str, Any]] = []
-    trades_by_candidate: dict[str, list[dict[str, Any]]] = {candidate["name"]: [] for candidate in candidates}
-    symbols_by_candidate: dict[str, list[pd.DataFrame]] = {candidate["name"]: [] for candidate in candidates}
+    skip = set(skip_units or ())
+    metric_rows: list[dict[str, Any]] = list(seed_metric_rows or [])
+    trades_by_candidate: dict[str, list[dict[str, Any]]] = {
+        candidate["name"]: list((seed_trades_by_candidate or {}).get(candidate["name"], []))
+        for candidate in candidates
+    }
+    symbols_by_candidate: dict[str, list[pd.DataFrame]] = {
+        candidate["name"]: list((seed_symbols_by_candidate or {}).get(candidate["name"], []))
+        for candidate in candidates
+    }
     scoring_by_fold: dict[tuple[str, str, str], dict[str, Any]] = {}
-    completed_folds: list[str] = []
+    for row in seed_scoring_rows or []:
+        item = _normalize_scoring_row(row, str(row.get("fold", "")))
+        scoring_by_fold[(str(item["exchange"]), str(item["symbol"]), str(item["fold"]))] = item
+    completed_units = normalize_completed_units(initial_completed_units)
+    completed_unit_keys = {unit_key(item["candidate"], item["fold"]) for item in completed_units}
+    fold_names = [str(window["fold"]) for window in windows]
+    candidate_names = [candidate["name"] for candidate in candidates]
+    completed_folds = summarize_completed_folds(
+        completed_units, candidate_names=candidate_names, fold_names=fold_names
+    )
     started_at = progress_started_at if progress_started_at is not None else time.time()
     worker_count = max(1, int(getattr(args, "evaluation_workers", 1)))
     executor_context: Any = (
@@ -727,6 +774,17 @@ def evaluate_validation_candidates(
     try:
         for window in windows:
             for candidate_index, candidate in enumerate(candidates):
+                fold_name = str(window["fold"])
+                key = unit_key(candidate["name"], fold_name)
+                if key in skip:
+                    # Verified skip: keep seeded CSV rows; do not re-evaluate.
+                    if key not in completed_unit_keys:
+                        completed_units.append({"candidate": candidate["name"], "fold": fold_name})
+                        completed_unit_keys.add(key)
+                    completed_folds = summarize_completed_folds(
+                        completed_units, candidate_names=candidate_names, fold_names=fold_names
+                    )
+                    continue
                 config = config_with_overrides(candidate["overrides"])
                 collected: list[dict[str, Any]] = []
                 trades, symbol_metrics, metrics = run_window(
@@ -739,12 +797,12 @@ def evaluate_validation_candidates(
                     scoring_rows=collected,
                 )
                 for row in collected:
-                    key = (str(row["exchange"]), str(row["symbol"]), str(window["fold"]))
-                    item = _normalize_scoring_row(row, str(window["fold"]))
-                    frozen = scoring_by_fold.get(key)
+                    scoring_key = (str(row["exchange"]), str(row["symbol"]), fold_name)
+                    item = _normalize_scoring_row(row, fold_name)
+                    frozen = scoring_by_fold.get(scoring_key)
                     if frozen is not None and frozen != item:
-                        raise ValueError(f"inconsistent per-symbol scoring coverage across candidates: {key}")
-                    scoring_by_fold[key] = item
+                        raise ValueError(f"inconsistent per-symbol scoring coverage across candidates: {scoring_key}")
+                    scoring_by_fold[scoring_key] = item
                 metric_row = {
                     "candidate": candidate["name"],
                     "family": candidate["family"],
@@ -759,13 +817,37 @@ def evaluate_validation_candidates(
                 # Incremental artifacts must never carry promotion booleans.
                 for banned in ("passed", "promote", "validation_gate", "promotion_authority"):
                     metric_row.pop(banned, None)
+                # Replace any stale row for this unit (fake-complete redo).
+                metric_rows = [
+                    row
+                    for row in metric_rows
+                    if unit_key(str(row.get("candidate", "")), str(row.get("fold", ""))) != key
+                ]
                 metric_rows.append(metric_row)
-                trades_by_candidate[candidate["name"]].extend(trade_records(trades, candidate=candidate["name"], fold=window["fold"], phase="validation"))
+                unit_trades = trade_records(
+                    trades, candidate=candidate["name"], fold=window["fold"], phase="validation"
+                )
+                trades_by_candidate[candidate["name"]] = [
+                    row
+                    for row in trades_by_candidate[candidate["name"]]
+                    if str(row.get("fold", "")) != fold_name
+                ]
+                trades_by_candidate[candidate["name"]].extend(unit_trades)
                 if not symbol_metrics.empty:
                     symbol_metrics = symbol_metrics.assign(candidate=candidate["name"], fold=window["fold"])
+                    symbols_by_candidate[candidate["name"]] = [
+                        frame
+                        for frame in symbols_by_candidate[candidate["name"]]
+                        if "fold" not in frame.columns or str(frame["fold"].iloc[0]) != fold_name
+                    ]
                     symbols_by_candidate[candidate["name"]].append(symbol_metrics)
-                if candidate_index == len(candidates) - 1:
-                    completed_folds.append(str(window["fold"]))
+                if key not in completed_unit_keys:
+                    completed_units.append({"candidate": candidate["name"], "fold": fold_name})
+                    completed_unit_keys.add(key)
+                completed_units = normalize_completed_units(completed_units)
+                completed_folds = summarize_completed_folds(
+                    completed_units, candidate_names=candidate_names, fold_names=fold_names
+                )
                 if output_dir is not None:
                     scoring_rows = list(scoring_by_fold.values())
                     atomic_write_csv(output_dir / "fold_metrics.csv", pd.DataFrame(metric_rows))
@@ -773,13 +855,25 @@ def evaluate_validation_candidates(
                         output_dir / "scoring_coverage.csv",
                         pd.DataFrame(scoring_rows, columns=SCORING_COVERAGE_COLUMNS),
                     )
+                    all_trades = [row for rows in trades_by_candidate.values() for row in rows]
+                    atomic_write_csv(output_dir / "validation_trades.csv", pd.DataFrame(all_trades))
+                    symbol_frames = [
+                        frame for frames in symbols_by_candidate.values() for frame in frames if not frame.empty
+                    ]
+                    if symbol_frames:
+                        atomic_write_csv(
+                            output_dir / "validation_symbol_metrics.csv",
+                            pd.concat(symbol_frames, ignore_index=True),
+                        )
                     write_run_progress(
                         output_dir,
                         phase="evaluating",
-                        current_fold=str(window["fold"]),
+                        current_fold=fold_name,
                         completed_folds=completed_folds,
                         elapsed_sec=time.time() - started_at,
                         skips_not_yet_listed=count_not_yet_listed(scoring_rows),
+                        identity=progress_identity,
+                        completed_units=completed_units,
                     )
     finally:
         if executor_context is not None:
@@ -1236,29 +1330,109 @@ def run_validation(args: argparse.Namespace) -> Path:
     production_config_path = Path("config.yaml")
     production_config_hash_before = sha256_file(production_config_path) if production_config_path.exists() else None
     start, end = default_window(args)
-    if args.smoke:
-        run_label = "research_smoke_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    resume_dir = getattr(args, "resume_dir", None)
+    resume_progress: dict[str, Any] | None = None
+    resume_units: list[dict[str, str]] = []
+    skip_units: set[tuple[str, str]] = set()
+    run_lock: RunDirectoryLock | None = None
+    if resume_dir:
+        output_dir, resume_progress, resume_units = prepare_resume_directory(Path(resume_dir))
+        ensure_research_output_dir(output_dir, smoke=bool(args.smoke))
+        run_lock = RunDirectoryLock(output_dir)
+        run_lock.acquire()
     else:
-        run_label = "strategy_validation_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    output_dir = Path(args.reports_dir) / run_label
-    ensure_research_output_dir(output_dir, smoke=bool(args.smoke))
-    output_dir.mkdir(parents=True, exist_ok=False)
+        if args.smoke:
+            run_label = "research_smoke_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        else:
+            run_label = "strategy_validation_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        output_dir = Path(args.reports_dir) / run_label
+        ensure_research_output_dir(output_dir, smoke=bool(args.smoke))
+        output_dir.mkdir(parents=True, exist_ok=False)
+        run_lock = RunDirectoryLock(output_dir)
+        run_lock.acquire()
     args._account_output_dir = str(output_dir)
+    try:
+        return _run_validation_body(
+            args,
+            output_dir=output_dir,
+            start=start,
+            end=end,
+            accounting_metadata=accounting_metadata,
+            production_config_path=production_config_path,
+            production_config_hash_before=production_config_hash_before,
+            resume_progress=resume_progress,
+            resume_units=resume_units,
+            skip_units=skip_units,
+        )
+    finally:
+        if run_lock is not None:
+            run_lock.release()
+
+
+def _run_validation_body(
+    args: argparse.Namespace,
+    *,
+    output_dir: Path,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    accounting_metadata: dict[str, Any],
+    production_config_path: Path,
+    production_config_hash_before: str | None,
+    resume_progress: dict[str, Any] | None,
+    resume_units: list[dict[str, str]],
+    skip_units: set[tuple[str, str]],
+) -> Path:
+    resuming = resume_progress is not None
     if getattr(args, "account_contract", None):
         # Preserve the exact supplied protocol. Keep relative funding resolution at
         # the original directory; every replay pins the protocol and source SHA.
-        (output_dir / "account_contract.json").write_bytes(Path(args.account_contract).read_bytes())
+        contract_dest = output_dir / "account_contract.json"
+        if not resuming or not contract_dest.exists():
+            contract_dest.write_bytes(Path(args.account_contract).read_bytes())
     cache_dir = Path(args.cache_dir)
     config = load_config()
     min_quote_volume = args.min_quote_volume
     if min_quote_volume is None:
         min_quote_volume = float(config_value(config, "bot", "min_quote_volume", 10_000_000))
     candidates = getattr(args, "_frozen_candidates", None) or load_candidates(args.candidate_overrides)
-    write_json(output_dir / "candidate_registry.json", {
-        "candidates": candidates, "base_config_sha256": strategy_hash(DEFAULT_CONFIG),
-        "candidate_set_sha256": hashlib.sha256(json.dumps(candidates, ensure_ascii=False, sort_keys=True,
-                                                        separators=(",", ":")).encode()).hexdigest()})
+    if not resuming:
+        write_json(output_dir / "candidate_registry.json", {
+            "candidates": candidates, "base_config_sha256": strategy_hash(DEFAULT_CONFIG),
+            "candidate_set_sha256": hashlib.sha256(json.dumps(candidates, ensure_ascii=False, sort_keys=True,
+                                                            separators=(",", ":")).encode()).hexdigest()})
     snapshot = load_or_build_snapshot(args, output_dir, min_quote_volume)
+
+    universe_sha = None
+    snapshot_path = output_dir / "universe_snapshot.json"
+    if snapshot_path.exists():
+        universe_sha = sha256_file(snapshot_path)
+    contract_path = Path(args.account_contract) if getattr(args, "account_contract", None) else None
+    if resuming and (output_dir / "account_contract.json").exists() and (
+        contract_path is None or not Path(contract_path).exists()
+    ):
+        contract_path = output_dir / "account_contract.json"
+    account_contract_sha, funding_digest = funding_digest_from_contract_path(contract_path)
+    if getattr(args, "account_contract_sha256", None):
+        account_contract_sha = str(args.account_contract_sha256)
+    identity = build_run_identity(
+        universe_sha256=universe_sha,
+        account_contract_sha256=account_contract_sha,
+        funding_evidence_digest_value=funding_digest,
+        window_start=str(start),
+        window_end=str(end),
+        seed=int(args.seed),
+        coverage_semantics=COVERAGE_SEMANTICS,
+        experiment_registry_id=getattr(args, "experiment_registry_id", None),
+    )
+    if resuming:
+        assert resume_progress is not None
+        stored_identity = resume_progress.get("identity") or {}
+        conflicts = compare_identities(stored_identity, identity)
+        if conflicts:
+            raise ResumeRejected(
+                "identity mismatch: " + ", ".join(conflicts) + "; refusing resume without deleting progress"
+            )
+        identity = dict(stored_identity)
 
     fetch_start = start - pd.Timedelta(days=50)
     datasets, coverage_rows = prepare_snapshot_datasets(
@@ -1299,18 +1473,53 @@ def run_validation(args: argparse.Namespace) -> Path:
 
     # Knife 1: listing/fold coverage preflight before expensive candidate evaluation.
     preflight_datasets = {"binance": datasets}
-    universe_sha = None
-    snapshot_path = output_dir / "universe_snapshot.json"
-    if snapshot_path.exists():
-        universe_sha = sha256_file(snapshot_path)
-    preflight = run_coverage_preflight(
-        preflight_datasets,
-        windows,
-        step=interval_ms(args.interval),
-        output_dir=output_dir,
-        coverage_semantics=COVERAGE_SEMANTICS,
-        universe_sha256=universe_sha,
-    )
+    seed_metric_rows: list[dict[str, Any]] = []
+    seed_trades: dict[str, list[dict[str, Any]]] | None = None
+    seed_symbols: dict[str, list[pd.DataFrame]] | None = None
+    seed_scoring: list[dict[str, Any]] = []
+    initial_completed_units: list[dict[str, str]] = []
+    if resuming:
+        assert resume_progress is not None
+        skip_units, redo_entries = verified_skip_units(output_dir, resume_units)
+        for candidate_name, fold_name, missing_csv in redo_entries:
+            print(
+                f"resume redo unit candidate={candidate_name} fold={fold_name} missing={missing_csv}",
+                file=sys.stderr,
+            )
+        initial_completed_units = [
+            unit for unit in resume_units if unit_key(unit["candidate"], unit["fold"]) in skip_units
+        ]
+        seed_metric_rows, seed_trades, seed_symbols, seed_scoring = load_seed_state_from_csvs(
+            output_dir, candidates=candidates, skip_units=skip_units
+        )
+        prior_error = resume_progress.get("last_error")
+        if resume_progress.get("phase") == "failed" and prior_error:
+            print(f"resuming failed run; prior last_error={prior_error}", file=sys.stderr)
+
+        action, existing_preflight = preflight_reusable(output_dir, identity)
+        if action == "reject":
+            raise ResumeRejected("preflight identity mismatch relative to run_progress.identity; refusing resume")
+        if action == "reuse" and existing_preflight is not None:
+            preflight = existing_preflight
+            print("reusing existing preflight_coverage.json (identity matched)", file=sys.stderr)
+        else:
+            preflight = run_coverage_preflight(
+                preflight_datasets,
+                windows,
+                step=interval_ms(args.interval),
+                output_dir=output_dir,
+                coverage_semantics=COVERAGE_SEMANTICS,
+                universe_sha256=universe_sha,
+            )
+    else:
+        preflight = run_coverage_preflight(
+            preflight_datasets,
+            windows,
+            step=interval_ms(args.interval),
+            output_dir=output_dir,
+            coverage_semantics=COVERAGE_SEMANTICS,
+            universe_sha256=universe_sha,
+        )
     preflight_rejects = int(preflight["summary"].get("would_reject", 0))
     if preflight_rejects and not args.smoke:
         write_run_progress(
@@ -1321,19 +1530,29 @@ def run_validation(args: argparse.Namespace) -> Path:
             elapsed_sec=0.0,
             skips_not_yet_listed=int(preflight["summary"].get("skip_not_yet_listed", 0)),
             last_error=f"preflight would_reject={preflight_rejects} summary={preflight['summary']}",
+            identity=identity,
+            completed_units=initial_completed_units if resuming else [],
         )
         print(f"preflight blocked evaluation: {preflight['summary']}", file=sys.stderr)
         raise ValueError(f"coverage preflight would_reject={preflight_rejects}; see preflight_coverage.json")
 
     progress_started_at = time.time()
-    scoring_rows: list[dict[str, Any]] = []
+    if resuming and resume_progress is not None:
+        progress_started_at = time.time() - float(resume_progress.get("elapsed_sec") or 0.0)
+    scoring_rows: list[dict[str, Any]] = list(seed_scoring)
     write_run_progress(
         output_dir,
         phase="evaluating",
         current_fold=str(windows[0]["fold"]) if windows else None,
-        completed_folds=[],
-        elapsed_sec=0.0,
+        completed_folds=summarize_completed_folds(
+            initial_completed_units,
+            candidate_names=[c["name"] for c in candidates],
+            fold_names=[str(w["fold"]) for w in windows],
+        ),
+        elapsed_sec=0.0 if not resuming else float(resume_progress.get("elapsed_sec") or 0.0),
         skips_not_yet_listed=int(preflight["summary"].get("skip_not_yet_listed", 0)),
+        identity=identity,
+        completed_units=initial_completed_units,
     )
     try:
         fold_metrics, validation_trades, validation_symbol_metrics, scoring_rows = evaluate_validation_candidates(
@@ -1343,18 +1562,32 @@ def run_validation(args: argparse.Namespace) -> Path:
             args,
             output_dir=output_dir,
             progress_started_at=progress_started_at,
+            skip_units=skip_units,
+            seed_metric_rows=seed_metric_rows,
+            seed_trades_by_candidate=seed_trades,
+            seed_symbols_by_candidate=seed_symbols,
+            seed_scoring_rows=seed_scoring,
+            progress_identity=identity,
+            initial_completed_units=initial_completed_units,
         )
     except Exception as exc:
+        # Preserve completed_units / identity on failure (do not wipe progress).
         write_run_progress(
             output_dir,
             phase="failed",
             current_fold=None,
-            completed_folds=[],
+            completed_folds=summarize_completed_folds(
+                initial_completed_units,
+                candidate_names=[c["name"] for c in candidates],
+                fold_names=[str(w["fold"]) for w in windows],
+            ),
             elapsed_sec=time.time() - progress_started_at,
             skips_not_yet_listed=count_not_yet_listed(scoring_rows)
             if scoring_rows
             else int(preflight["summary"].get("skip_not_yet_listed", 0)),
             last_error=str(exc),
+            identity=identity,
+            completed_units=None,
         )
         raise
     write_run_progress(
@@ -1364,6 +1597,8 @@ def run_validation(args: argparse.Namespace) -> Path:
         completed_folds=[str(window["fold"]) for window in windows],
         elapsed_sec=time.time() - progress_started_at,
         skips_not_yet_listed=count_not_yet_listed(scoring_rows),
+        identity=identity,
+        completed_units=None,
     )
     comparison = compare_candidates(candidates, fold_metrics, validation_trades, validation_symbol_metrics, args.bootstrap_iterations, args.seed)
     selected_name: str | None = None
@@ -1534,13 +1769,19 @@ def run_validation(args: argparse.Namespace) -> Path:
         completed_folds=[str(window["fold"]) for window in windows],
         elapsed_sec=time.time() - progress_started_at,
         skips_not_yet_listed=skip_not_yet_listed_count,
+        identity=identity,
+        completed_units=None,
     )
     print(f"验证完成: {report_path.resolve()}")
     return report_path
 
 
 def main() -> None:
-    run_validation(parse_args())
+    try:
+        run_validation(parse_args())
+    except ResumeRejected as exc:
+        code = emit_resume_rejection(str(exc))
+        raise SystemExit(code) from exc
 
 
 if __name__ == "__main__":

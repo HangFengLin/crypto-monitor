@@ -35,7 +35,13 @@ from strategy_validation import (
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="按冻结快照完整重放账户，写全新报告并保留历史产物")
+    parser = argparse.ArgumentParser(
+        description=(
+            "按冻结快照完整重放账户，写全新报告并保留历史产物。"
+            "注意：这是整包重放到新目录；同目录 candidate×fold 断点续跑请用 "
+            "strategy_validation.py --resume-dir（刀3），二者不可混用。"
+        )
+    )
     parser.add_argument("--report-dir", required=True)
     parser.add_argument(
         "--account-contract", default=None, help="必须显式提供账户/完整资金费合同，不使用旧逐笔指标补证"

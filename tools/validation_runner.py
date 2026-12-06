@@ -66,6 +66,7 @@ def build_strategy_validation_command(
     reports_dir: str,
     smoke: bool,
     extra_args: list[str],
+    resume_dir: Path | str | None = None,
 ) -> list[str]:
     cmd = ["python3", "strategy_validation.py"]
     if universe_snapshot is not None:
@@ -96,6 +97,9 @@ def build_strategy_validation_command(
             experiment_registry_id,
         ]
     )
+    if resume_dir:
+        # Knife3 same-directory resume; not the whole-package replay tool.
+        cmd.extend(["--resume-dir", str(resume_dir)])
     if smoke:
         cmd.append("--smoke")
     cmd.extend(extra_args)
@@ -333,6 +337,15 @@ def _base_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-resource-check", action="store_true")
     parser.add_argument("--allow-overlap", action="store_true")
     parser.add_argument("--overlap-detector", default="default", help="default|inject (tests)")
+    parser.add_argument(
+        "--resume-dir",
+        default=None,
+        help=(
+            "Pass through to strategy_validation --resume-dir (knife3 same-directory unit resume). "
+            "Does not create a new experiment_registry_id; reuses identity.experiment_registry_id. "
+            "Not resume_strategy_validation.py (whole-package replay into a new directory)."
+        ),
+    )
     parser.add_argument("extra", nargs=argparse.REMAINDER, help="Extra args after -- passed through")
     return parser
 
@@ -378,8 +391,40 @@ def run_validation_local(
         )
 
     # B1: non-smoke L1 must obtain a registry id before launch.
+    # Knife3 resume must reuse the original id — never mint a new registry row id.
     needs_hard_registry = layer == "L1" and not smoke
-    experiment_id = generate_experiment_id() if needs_hard_registry or layer == "L0" else generate_experiment_id()
+    resume_dir = Path(args.resume_dir) if getattr(args, "resume_dir", None) else None
+    if resume_dir is not None and not resume_dir.is_absolute():
+        resume_dir = project_root / resume_dir
+    if resume_dir is not None:
+        progress_path = resume_dir / "run_progress.json"
+        if not progress_path.exists():
+            return RunnerResult(
+                exit_code=2,
+                experiment_id=None,
+                conclusion="resume rejected: missing run_progress.json",
+            )
+        try:
+            progress_payload = json.loads(progress_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return RunnerResult(
+                exit_code=2,
+                experiment_id=None,
+                conclusion=f"resume rejected: unreadable run_progress.json: {exc}",
+            )
+        stored_identity = progress_payload.get("identity") if isinstance(progress_payload, dict) else None
+        stored_id = None
+        if isinstance(stored_identity, dict):
+            stored_id = stored_identity.get("experiment_registry_id")
+        if needs_hard_registry and not stored_id:
+            return RunnerResult(
+                exit_code=2,
+                experiment_id=None,
+                conclusion="resume rejected: L1 resume requires identity.experiment_registry_id",
+            )
+        experiment_id = str(stored_id) if stored_id else generate_experiment_id()
+    else:
+        experiment_id = generate_experiment_id() if needs_hard_registry or layer == "L0" else generate_experiment_id()
     if needs_hard_registry and not experiment_id:
         pending_fail = registry.make_record(
             experiment_id="exp_registry_rejected",
@@ -473,6 +518,7 @@ def run_validation_local(
         reports_dir=str(Path(args.reports_dir)),
         smoke=smoke,
         extra_args=[item for item in (args.extra or []) if item != "--"],
+        resume_dir=resume_dir,
     )
     command_text = " ".join(cmd)
     tree_sha = registry.code_tree_sha(project_root)
