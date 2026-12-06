@@ -6,19 +6,18 @@ import argparse
 import hashlib
 import io
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+from test_validation_account import FixtureDetector, full_window_fixture
+from test_validation_preflight import _freeze_snapshot, _prepare_from
 
 import strategy_validation as validation
 import validation_preflight as preflight
 import validation_resume as resume
-from test_validation_account import FixtureDetector, full_window_fixture
-from test_validation_preflight import _freeze_snapshot, _prepare_from
 
 
 def _identity(**overrides):

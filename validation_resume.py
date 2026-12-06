@@ -386,7 +386,7 @@ class RunDirectoryLock:
             pass
         self._held = False
 
-    def __enter__(self) -> "RunDirectoryLock":
+    def __enter__(self) -> RunDirectoryLock:
         self.acquire()
         return self
 

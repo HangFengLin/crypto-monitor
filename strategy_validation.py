@@ -68,8 +68,8 @@ from validation_resume import (
     funding_digest_from_contract_path,
     load_seed_state_from_csvs,
     normalize_completed_units,
-    prepare_resume_directory,
     preflight_reusable,
+    prepare_resume_directory,
     summarize_completed_folds,
     unit_key,
     verified_skip_units,
@@ -773,7 +773,7 @@ def evaluate_validation_candidates(
     )
     try:
         for window in windows:
-            for candidate_index, candidate in enumerate(candidates):
+            for candidate in candidates:
                 fold_name = str(window["fold"])
                 key = unit_key(candidate["name"], fold_name)
                 if key in skip:
