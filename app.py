@@ -2583,17 +2583,40 @@ async def paper_universe_loop(stop_event):
             pass
 
 
+PAPER_ALERT_IGNORED_KINDS = frozenset({"stale_trade"})
+
+
+def paper_alert_details(details):
+    """Fault-tracker input for paper_data.
+
+    A last trade older than the freshness budget is expected for genuinely
+    illiquid contracts; it must stay visible as a paper quote diagnostic but
+    must not, on its own, arm the paper-data outage alert. Real failures
+    (missing/failed quotes, K-line failures, whole-round errors) still pass.
+    """
+    kept = []
+    for item in details or []:
+        if isinstance(item, dict) and item.get("kind") in PAPER_ALERT_IGNORED_KINDS:
+            continue
+        kept.append(item)
+    return kept
+
+
 def publish_monitor_faults() -> None:
     """Count completed monitor rounds, independently of notification polling."""
     with state_lock:
         details = list(state.paper_data_details)
         raw_error = state.module_errors.get("paper_data")
+    alert_details = paper_alert_details(details)
+    if not alert_details and raw_error and not details:
+        # An error without structured diagnostics is still an outage.
+        alert_details = [{"kind": "invalid_data"}]
     tracking = {}
     journal_error = None
     if FAULT_TRACKER is not None:
         try:
             tracking = FAULT_TRACKER.observe(
-                "paper_data", details or ([{"kind": "invalid_data"}] if raw_error else []),
+                "paper_data", alert_details,
                 observation_id=str(time.monotonic_ns()),
             )
             journal_error = tracking.get("journal_error")

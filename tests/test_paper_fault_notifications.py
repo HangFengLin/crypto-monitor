@@ -28,27 +28,28 @@ class PaperFaultNotificationTest(unittest.TestCase):
             self.addCleanup(replacement.stop)
         self.box = Outbox(self.root / "outbox.json")
 
-    def observe(self, now, failed=True):
+    def observe(self, now, failed=True, kind="quote_request_failed"):
         self.clock = now
-        app.state.module_errors["paper_data"] = "TESTUSDT:15m 缺少有效新鲜报价" if failed else None
+        app.state.module_errors["paper_data"] = f"TESTUSDT:15m {kind} failure" if failed else None
         app.state.paper_data_details = ([{
-            "symbol": "TESTUSDT", "interval": "15m", "kind": "stale_trade",
-            "source_age_ms": 40000, "refresh_error": "invalid",
+            "symbol": "TESTUSDT", "interval": "15m", "kind": kind,
+            "error_type": "URLError", "source_age_ms": 40000, "refresh_error": "invalid",
         }] if failed else [])
         app.publish_monitor_faults()
         self.box.observe(*app.automatic_notification_inputs())
 
     def test_short_trade_gap_is_visible_and_recorded_without_feishu_alert(self):
         for now in (1000, 1012, 1024):
-            self.observe(now)
+            self.observe(now, kind="stale_trade")
         self.assertTrue(app.snapshot()["module_errors"]["paper_data"])
         self.assertFalse(app.state.paper_data_fault["alert_active"])
         self.observe(1031, failed=False)
         self.assertEqual(self.box.data["pending"], [])
         diagnostics = app.fault_diagnostics()
         self.assertTrue(diagnostics["available"])
-        recovered = [x for x in diagnostics["recent_events"] if x["event"] == "fault_recovered"]
-        self.assertEqual(recovered[-1]["details"][0]["symbol"], "TESTUSDT")
+        # Stale last-trade age stays a paper diagnostic: it never opens a
+        # fault-tracker incident, so no fault lifecycle event is journaled.
+        self.assertFalse([x for x in diagnostics["recent_events"] if x["event"] == "fault_started"])
         self.assertEqual(diagnostics["quote_max_age_ms"], 30000)
 
     def test_sustained_failure_alerts_once_and_brief_recovery_does_not_realert(self):
