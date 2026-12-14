@@ -169,10 +169,27 @@ class AuthorityGateTest(unittest.TestCase):
                 authority="promotion_candidate",
                 prior_exposure_note="",
             )
+        # A prior_exposure_note alone no longer opens promotion: the four
+        # 三道门 gate fields are required (see tests/test_three_gates_promotion.py).
+        with self.assertRaises(registry.RegistryRejected) as caught:
+            registry.validate_authority(
+                layer="L1",
+                authority="promotion_candidate",
+                prior_exposure_note="exposed relative to 20260621",
+            )
+        self.assertIn("three-gate fields", str(caught.exception))
         registry.validate_authority(
             layer="L1",
             authority="promotion_candidate",
             prior_exposure_note="exposed relative to 20260621",
+            gate1_verdict="pass",
+            gate2_path_evidence_ref={"path": "reports/path_evidence.json", "sha256": "a" * 64},
+            gate3_oos_window={"start": "2026-06-21", "end": "2026-12-31"},
+            drawdown_hard_caps={
+                "per_trade": {"value": 0.02, "basis": "账户净值%"},
+                "intraday": {"value": 0.05, "basis": "账户净值%，UTC 切日"},
+                "portfolio": {"value": 0.15, "basis": "峰谷 MDD"},
+            },
         )
 
 

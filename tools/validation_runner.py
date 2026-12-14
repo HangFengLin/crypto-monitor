@@ -374,6 +374,16 @@ def run_validation_local(
     layer = args.layer
     smoke = bool(args.smoke)
     authority = args.authority or registry.default_authority(layer)
+
+    # B2: the runner never writes a promotion row, whatever the gate fields say.
+    # Checked before validate_authority so the reason stays unambiguous.
+    if authority == registry.AUTHORITY_PROMOTION:
+        return RunnerResult(
+            exit_code=2,
+            experiment_id=None,
+            conclusion="registry_rejected: runner must not auto-write promotion_candidate",
+        )
+
     try:
         registry.validate_authority(
             layer=layer,
@@ -382,13 +392,6 @@ def run_validation_local(
         )
     except registry.RegistryRejected as exc:
         return RunnerResult(exit_code=2, experiment_id=None, conclusion=f"registry_rejected: {exc}")
-
-    if authority == registry.AUTHORITY_PROMOTION:
-        return RunnerResult(
-            exit_code=2,
-            experiment_id=None,
-            conclusion="registry_rejected: runner must not auto-write promotion_candidate",
-        )
 
     # B1: non-smoke L1 must obtain a registry id before launch.
     # Knife3 resume must reuse the original id — never mint a new registry row id.

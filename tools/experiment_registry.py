@@ -1,20 +1,36 @@
-"""Append-only experiment registry (JSONL) helpers for P1 validation runs."""
+"""Append-only experiment registry (JSONL) helpers for P1 validation runs.
+
+Promotion (authority ``promotion_candidate``) is fail-closed: a row may only
+enter promotion when the four 三道门 gate fields declared in
+``experiments/registry/schema.md`` are present and pass
+``tools.three_gates``, and only with ``status == "succeeded"``. Both write
+paths (``append_record`` and ``write_sidecar``) validate before touching disk.
+Reads stay permissive so historical rows without those fields remain readable;
+they simply cannot be promoted.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import secrets
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from tools import three_gates
+
 AUTHORITY_L0 = "research_only"
 AUTHORITY_L1_DEFAULT = "not_publishable"
 AUTHORITY_PROMOTION = "promotion_candidate"
+VALID_AUTHORITIES = frozenset({AUTHORITY_L0, AUTHORITY_L1_DEFAULT, AUTHORITY_PROMOTION})
 VALID_STATUSES = frozenset({"pending", "running", "succeeded", "failed", "aborted"})
 VALID_LAYERS = frozenset({"L0", "L1"})
 VALID_REGISTRATION_MODES = frozenset({"normal", "backfill"})
+PROMOTION_GATE_FIELDS = three_gates.PROMOTION_GATE_FIELDS
+# Distinguishes "field not supplied" from "field supplied as null" in promotion checks.
+_MISSING = object()
 FAILURE_REASON_CODES = frozenset(
     {
         "preflight_would_reject",
@@ -75,11 +91,32 @@ def funding_evidence_digest(contract: dict[str, Any] | None) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+def _reject_promotion_gate_fields(fields: Mapping[str, Any]) -> None:
+    """Fail-closed 三道门 check for the four promotion gate fields."""
+    try:
+        three_gates.validate_promotion_gate_fields(fields)
+    except three_gates.GateFieldError as exc:
+        raise RegistryRejected(f"promotion_candidate rejected by three-gate fields: {exc}") from exc
+
+
+def promotion_gate_errors(record: Mapping[str, Any]) -> list[str]:
+    """Read-side, non-raising: every reason ``record`` may not enter promotion.
+
+    Historical rows without the gate fields stay readable; this only reports
+    that they cannot be promoted.
+    """
+    return three_gates.collect_gate_field_errors(record)
+
+
 def validate_authority(
     *,
     layer: str,
     authority: str,
     prior_exposure_note: str | None = None,
+    gate1_verdict: Any = _MISSING,
+    gate2_path_evidence_ref: Any = _MISSING,
+    gate3_oos_window: Any = _MISSING,
+    drawdown_hard_caps: Any = _MISSING,
 ) -> None:
     if layer not in VALID_LAYERS:
         raise RegistryRejected(f"unsupported layer: {layer}")
@@ -90,11 +127,45 @@ def validate_authority(
     if authority == AUTHORITY_L0:
         raise RegistryRejected("L1 authority must not be research_only")
     if authority == AUTHORITY_PROMOTION:
-        if not (prior_exposure_note or "").strip():
+        if not isinstance(prior_exposure_note, str) or not prior_exposure_note.strip():
             raise RegistryRejected("promotion_candidate requires non-empty prior_exposure_note")
+        provided = {
+            "gate1_verdict": gate1_verdict,
+            "gate2_path_evidence_ref": gate2_path_evidence_ref,
+            "gate3_oos_window": gate3_oos_window,
+            "drawdown_hard_caps": drawdown_hard_caps,
+        }
+        _reject_promotion_gate_fields({name: value for name, value in provided.items() if value is not _MISSING})
         return
     if authority != AUTHORITY_L1_DEFAULT:
         raise RegistryRejected(f"unsupported L1 authority: {authority}")
+
+
+def validate_record_for_append(record: Any) -> None:
+    """Fail-closed write gate applied to every row that reaches disk.
+
+    ``append_record`` and ``write_sidecar`` are the real write paths, so they
+    re-validate each row: a promotion row cannot bypass ``make_record`` /
+    ``validate_authority`` by being written directly, an unknown or missing
+    authority is refused, an unknown status is refused, and a promotion row
+    must carry ``status == "succeeded"``.
+    """
+    if not isinstance(record, dict):
+        raise RegistryRejected("registry record must be a JSON object")
+    authority = record.get("authority")
+    if not isinstance(authority, str) or authority not in VALID_AUTHORITIES:
+        raise RegistryRejected(f"registry record requires a known authority, got {authority!r}")
+    status = record.get("status", _MISSING)
+    if status is not _MISSING and (not isinstance(status, str) or status not in VALID_STATUSES):
+        raise RegistryRejected(f"registry record has unsupported status: {status!r}")
+    if authority == AUTHORITY_PROMOTION and status != "succeeded":
+        raise RegistryRejected("promotion_candidate requires status == 'succeeded'")
+    validate_authority(
+        layer=record.get("layer"),
+        authority=authority,
+        prior_exposure_note=record.get("prior_exposure_note"),
+        **{name: record[name] for name in PROMOTION_GATE_FIELDS if name in record},
+    )
 
 
 def default_authority(layer: str) -> str:
@@ -135,16 +206,26 @@ def make_record(
     manifest_sha256_after: str | None = None,
     created_at: str | None = None,
     recorded_at: str | None = None,
+    gate1_verdict: Any = None,
+    gate2_path_evidence_ref: Any = None,
+    gate3_oos_window: Any = None,
+    drawdown_hard_caps: Any = None,
 ) -> dict[str, Any]:
-    if status not in VALID_STATUSES:
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         raise RegistryRejected(f"unsupported status: {status}")
     if registration_mode not in VALID_REGISTRATION_MODES:
         raise RegistryRejected(f"unsupported registration_mode: {registration_mode}")
     resolved_authority = authority if authority is not None else default_authority(layer)
+    if resolved_authority == AUTHORITY_PROMOTION and status != "succeeded":
+        raise RegistryRejected("promotion_candidate requires status == 'succeeded'")
     validate_authority(
         layer=layer,
         authority=resolved_authority,
         prior_exposure_note=prior_exposure_note,
+        gate1_verdict=gate1_verdict,
+        gate2_path_evidence_ref=gate2_path_evidence_ref,
+        gate3_oos_window=gate3_oos_window,
+        drawdown_hard_caps=drawdown_hard_caps,
     )
     now = recorded_at or utc_now_iso()
     return {
@@ -171,6 +252,10 @@ def make_record(
         "attempt_index": attempt_index,
         "prior_exposure_note": prior_exposure_note,
         "authority": resolved_authority,
+        "gate1_verdict": gate1_verdict,
+        "gate2_path_evidence_ref": gate2_path_evidence_ref,
+        "gate3_oos_window": gate3_oos_window,
+        "drawdown_hard_caps": drawdown_hard_caps,
         "manifest_path": manifest_path,
         "parent_id": parent_id,
         "registration_mode": registration_mode,
@@ -182,7 +267,12 @@ def make_record(
 
 
 def append_record(registry_path: Path, record: dict[str, Any]) -> None:
-    """Append one JSONL row. Never rewrite historical lines."""
+    """Append one JSONL row. Never rewrite historical lines.
+
+    The row is validated before anything is written, so a rejected promotion
+    attempt leaves the registry file untouched.
+    """
+    validate_record_for_append(record)
     registry_path = Path(registry_path)
     registry_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, ensure_ascii=False, sort_keys=True)
@@ -211,6 +301,12 @@ def latest_record(registry_path: Path, experiment_id: str) -> dict[str, Any] | N
 
 
 def write_sidecar(report_dir: Path, record: dict[str, Any]) -> Path:
+    """Write the per-run sidecar copy of a registry row.
+
+    The sidecar is a second on-disk path for the same row, so it is validated
+    before anything is created: an invalid promotion row must not reach disk.
+    """
+    validate_record_for_append(record)
     report_dir = Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     path = report_dir / "registry_record.json"

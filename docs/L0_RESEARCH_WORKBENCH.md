@@ -40,6 +40,21 @@ python3 vectorbt_research.py --reports-dir reports
 - 输出 `reports/vectorbt_poc_<symbol>_<ts>/`；`manifest.json` 强制 `status=RESEARCH_ONLY`、`authority=RESEARCH_ONLY`。
 - 只加速“已缓存信号 + 过滤器”的研究筛选；不得写 `candidate_strategy.yaml`，不得生成可被误读为 L1 的 manifest 权威字段。
 
+## 与三道门的交叉引用
+
+三道门规格见 [STRATEGY_VALIDATION.md「三道门（v0.2 规格）」](STRATEGY_VALIDATION.md#三道门v02-规格)。
+L0 是快速证伪／诊断层，**不产生可晋级证据**，因此：
+
+- **L0 不得绕开门①「禁止扫参补救」的精神**：L0 的快速筛选、参数直觉、VectorBT 组合筛选都只能
+  用来**证伪**假设，不得用来「补」过门①（不得靠扫描参数、限笔、降频或其它补丁把裸策略经济性
+  做成看起来过门）。L0 结果不得被叙述为门①通过，更不得叙述为 L1 晋级或可部署。
+- **调离场类 L0（改 TP／SL、离场结构、持仓周期等）必须先满足门②证据**：没有真实 K 线路径
+  MFE／MAE 分布与可复算入离场归因时，只能在产物中显式标「**门②阻塞**」，并只输出数据缺口清单；
+  **不得**据此改离场参数上线，**不得**写入晋级候选。
+- **门③全绿前** L0 产物不得写晋级 `candidate_strategy.yaml`、不得触碰实盘；既有 `RESEARCH_ONLY`
+  护栏与目录隔离继续有效。
+- 门①诊断若涉及更高周期或更长持仓，跑前须显式声明成本地板是否计入资金费；未声明 → 缺证阻断。
+
 ## 防混层护栏（代码 + 测试）
 
 - 冒烟入口输出目录名必须是 `research_smoke_*`；正式入口输出目录名必须是 `strategy_validation_*`，互相拒绝（`strategy_validation.ensure_research_output_dir`）。
