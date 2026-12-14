@@ -504,12 +504,15 @@ L0／诊断目录命名与字段必须与晋级权威隔离（既有 `RESEARCH_O
 P1 登记簿四个字段 `gate1_verdict`、`gate2_path_evidence_ref`、`gate3_oos_window`、
 `drawdown_hard_caps` 在规格／文档中为**晋升流程必填**。为避免文档与代码漂移，落仓后由
 `tools/three_gates.py` 与 `tools/experiment_registry.py` 做 **fail-closed 强校验**
-（`validate_authority` / `make_record` / `append_record`）：
+（`validate_authority` / `make_record` / `append_record` / `write_sidecar`）：
 
 - **代码校验**：字段缺失／null／空白／类型非法／结构不符；`gate1_verdict` 非通过值；
   `gate2_path_evidence_ref` 非 `path + sha256` 结构；`gate3_oos_window` 不可解析、
-  `start >= end`、或与永久曝光窗有任何接触／重叠；`drawdown_hard_caps` 三类缺任一类，
-  或任一类缺数值／缺口径（含日内未声明切日时区）。任一不通过即拒绝进入 promotion。
+  `start >= end`、或与永久曝光窗有任何接触／重叠（两个端点亦不得接触）；
+  `drawdown_hard_caps` 三类缺任一类，或任一类缺数值／缺口径（含日内未声明**合法**切日时区）。
+  另：晋升行必须 `status == "succeeded"`、`prior_exposure_note` 必须是非空 string、未知 `status`
+  一律拒绝；sidecar（`registry_record.json`）写入前同样校验，不能绕过门禁。任一不通过即拒绝进入
+  promotion，且**写入前拒绝**（登记簿与 sidecar 文件都不被创建／改写）。
 - **代码不校验**：δ、`n_min`、回撤上限的具体数值是否合理；证据字节是否真实存在；
   研究结论是否成立。这些仍由评审按三道门清单复核。
 - **历史兼容**：非晋升历史行不带新字段仍可读（`iter_records` / `latest_record` /

@@ -3,8 +3,10 @@
 Promotion (authority ``promotion_candidate``) is fail-closed: a row may only
 enter promotion when the four 三道门 gate fields declared in
 ``experiments/registry/schema.md`` are present and pass
-``tools.three_gates``. Reads stay permissive so historical rows without those
-fields remain readable; they simply cannot be promoted.
+``tools.three_gates``, and only with ``status == "succeeded"``. Both write
+paths (``append_record`` and ``write_sidecar``) validate before touching disk.
+Reads stay permissive so historical rows without those fields remain readable;
+they simply cannot be promoted.
 """
 
 from __future__ import annotations
@@ -125,7 +127,7 @@ def validate_authority(
     if authority == AUTHORITY_L0:
         raise RegistryRejected("L1 authority must not be research_only")
     if authority == AUTHORITY_PROMOTION:
-        if not (prior_exposure_note or "").strip():
+        if not isinstance(prior_exposure_note, str) or not prior_exposure_note.strip():
             raise RegistryRejected("promotion_candidate requires non-empty prior_exposure_note")
         provided = {
             "gate1_verdict": gate1_verdict,
@@ -140,18 +142,24 @@ def validate_authority(
 
 
 def validate_record_for_append(record: Any) -> None:
-    """Fail-closed write gate applied to every appended row.
+    """Fail-closed write gate applied to every row that reaches disk.
 
-    ``append_record`` is the real registry write path, so it re-validates the
-    authority of each row: a promotion row cannot bypass ``make_record`` /
-    ``validate_authority`` by being appended directly, and an unknown or
-    missing authority is refused instead of being written.
+    ``append_record`` and ``write_sidecar`` are the real write paths, so they
+    re-validate each row: a promotion row cannot bypass ``make_record`` /
+    ``validate_authority`` by being written directly, an unknown or missing
+    authority is refused, an unknown status is refused, and a promotion row
+    must carry ``status == "succeeded"``.
     """
     if not isinstance(record, dict):
         raise RegistryRejected("registry record must be a JSON object")
     authority = record.get("authority")
     if not isinstance(authority, str) or authority not in VALID_AUTHORITIES:
         raise RegistryRejected(f"registry record requires a known authority, got {authority!r}")
+    status = record.get("status", _MISSING)
+    if status is not _MISSING and (not isinstance(status, str) or status not in VALID_STATUSES):
+        raise RegistryRejected(f"registry record has unsupported status: {status!r}")
+    if authority == AUTHORITY_PROMOTION and status != "succeeded":
+        raise RegistryRejected("promotion_candidate requires status == 'succeeded'")
     validate_authority(
         layer=record.get("layer"),
         authority=authority,
@@ -203,11 +211,13 @@ def make_record(
     gate3_oos_window: Any = None,
     drawdown_hard_caps: Any = None,
 ) -> dict[str, Any]:
-    if status not in VALID_STATUSES:
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         raise RegistryRejected(f"unsupported status: {status}")
     if registration_mode not in VALID_REGISTRATION_MODES:
         raise RegistryRejected(f"unsupported registration_mode: {registration_mode}")
     resolved_authority = authority if authority is not None else default_authority(layer)
+    if resolved_authority == AUTHORITY_PROMOTION and status != "succeeded":
+        raise RegistryRejected("promotion_candidate requires status == 'succeeded'")
     validate_authority(
         layer=layer,
         authority=resolved_authority,
@@ -291,6 +301,12 @@ def latest_record(registry_path: Path, experiment_id: str) -> dict[str, Any] | N
 
 
 def write_sidecar(report_dir: Path, record: dict[str, Any]) -> Path:
+    """Write the per-run sidecar copy of a registry row.
+
+    The sidecar is a second on-disk path for the same row, so it is validated
+    before anything is created: an invalid promotion row must not reach disk.
+    """
+    validate_record_for_append(record)
     report_dir = Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
     path = report_dir / "registry_record.json"

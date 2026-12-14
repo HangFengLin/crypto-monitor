@@ -455,6 +455,289 @@ class HistoricalReadTest(unittest.TestCase):
             self.assertEqual(len(registry.iter_records(path)), 1)
 
 
+class SidecarWriteGateTest(unittest.TestCase):
+    """P1-1(a): the sidecar is a second on-disk path and must be gated too."""
+
+    def test_sidecar_rejects_promotion_row_without_gates_and_creates_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "report"
+            for field in registry.PROMOTION_GATE_FIELDS:
+                with self.subTest(field):
+                    with self.assertRaises(registry.RegistryRejected) as caught:
+                        registry.write_sidecar(report_dir, _without(_promotion_record(), field))
+                    self.assertIn(field, str(caught.exception))
+                    self.assertFalse(report_dir.exists())
+
+    def test_sidecar_rejects_promotion_row_with_non_succeeded_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "report"
+            for status in ("failed", "aborted", "pending", "running"):
+                with self.subTest(status):
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.write_sidecar(report_dir, _promotion_record(status=status))
+                    self.assertFalse(report_dir.exists())
+
+    def test_sidecar_accepts_fully_gated_promotion_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "report"
+            sidecar = registry.write_sidecar(report_dir, _promotion_record())
+            self.assertTrue(sidecar.exists())
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+            self.assertEqual(payload["authority"], "promotion_candidate")
+            self.assertEqual(payload["status"], "succeeded")
+
+    def test_sidecar_still_writes_non_promotion_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "report"
+            sidecar = registry.write_sidecar(
+                report_dir,
+                {
+                    "id": "exp_20261214T000000Z_plain",
+                    "layer": "L1",
+                    "status": "failed",
+                    "authority": "not_publishable",
+                    "prior_exposure_note": "",
+                },
+            )
+            self.assertTrue(sidecar.exists())
+
+
+class PromotionStatusTest(unittest.TestCase):
+    """P1-1(b): only a succeeded experiment may enter promotion."""
+
+    def test_make_record_rejects_promotion_with_non_succeeded_status(self):
+        for status in ("failed", "aborted", "pending", "running"):
+            with self.subTest(status):
+                with self.assertRaises(registry.RegistryRejected) as caught:
+                    registry.make_record(
+                        experiment_id="exp_20261214T000000Z_status",
+                        hypothesis_one_liner="status gate",
+                        layer="L1",
+                        status=status,
+                        authority="promotion_candidate",
+                        prior_exposure_note=PRIOR_EXPOSURE_NOTE,
+                        **_valid_gate_fields(),
+                    )
+                self.assertIn("succeeded", str(caught.exception))
+
+    def test_make_record_still_accepts_succeeded_promotion(self):
+        record = registry.make_record(
+            experiment_id="exp_20261214T000000Z_status_ok",
+            hypothesis_one_liner="status gate",
+            layer="L1",
+            status="succeeded",
+            authority="promotion_candidate",
+            prior_exposure_note=PRIOR_EXPOSURE_NOTE,
+            **_valid_gate_fields(),
+        )
+        self.assertEqual(record["status"], "succeeded")
+
+    def test_direct_append_rejects_promotion_with_non_succeeded_or_missing_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "registry.jsonl"
+            records = [_promotion_record(status=status) for status in ("failed", "aborted", "pending", "running")]
+            records.append(_without(_promotion_record(), "status"))
+            for record in records:
+                with self.subTest(status=record.get("status", "<missing>")):
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.append_record(path, record)
+                    self.assertFalse(path.exists())
+
+    def test_direct_append_rejects_unknown_status_for_any_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "registry.jsonl"
+            for status in ("done", "Succeeded", "", None, 1, ["succeeded"]):
+                with self.subTest(status=status):
+                    record = {
+                        "id": "exp_20261214T000000Z_badstatus",
+                        "layer": "L1",
+                        "status": status,
+                        "authority": "not_publishable",
+                        "prior_exposure_note": "",
+                    }
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.append_record(path, record)
+                    self.assertFalse(path.exists())
+
+
+class PriorExposureNoteTypeTest(unittest.TestCase):
+    """P1-1(c): a non-string prior_exposure_note must be a rejection, not a crash."""
+
+    def test_non_string_prior_exposure_note_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "registry.jsonl"
+            for value in (123, True, 1.5, ["x"], {"a": 1}, object()):
+                with self.subTest(value=type(value).__name__):
+                    with self.assertRaises(registry.RegistryRejected) as caught:
+                        registry.validate_authority(
+                            layer="L1",
+                            authority="promotion_candidate",
+                            prior_exposure_note=value,
+                            **_valid_gate_fields(),
+                        )
+                    self.assertIn("prior_exposure_note", str(caught.exception))
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.append_record(path, _promotion_record(prior_exposure_note=value))
+                    self.assertFalse(path.exists())
+
+
+class IntradayTimezoneTest(unittest.TestCase):
+    """P1-2: the day-cut timezone must be a legal timezone token, not a word match."""
+
+    def _caps(self, intraday_basis: str) -> dict[str, Any]:
+        return _mutated(
+            "drawdown_hard_caps",
+            {
+                "per_trade": {"value": 0.02, "basis": "账户净值%"},
+                "intraday": {"value": 0.05, "basis": intraday_basis},
+                "portfolio": {"value": 0.15, "basis": "峰谷 MDD"},
+            },
+        )
+
+    def test_word_internal_and_illegal_offsets_are_rejected(self):
+        for basis in (
+            "outcome",
+            "dutch",
+            "UTC+99",
+            "UTC+15",
+            "UTC+8:99",
+            "UTC+8am",
+            "xUTC",
+            "UTCX",
+            "UTC+",
+            "账户净值%",
+        ):
+            with self.subTest(basis):
+                errors = three_gates.collect_gate_field_errors(self._caps(basis))
+                self.assertTrue(any("timezone" in error for error in errors), errors)
+
+    def test_legal_timezone_tokens_are_accepted(self):
+        for basis in (
+            "UTC",
+            "utc",
+            "UTC+8",
+            "UTC-5",
+            "UTC+14",
+            "UTC+08:00",
+            "UTC+05:30",
+            "UTC+8:30",
+            "UTC+14:00",
+            "UTC 切日",
+            "按UTC切日",
+            "账户净值%，UTC+8切日",
+        ):
+            with self.subTest(basis):
+                self.assertEqual(three_gates.collect_gate_field_errors(self._caps(basis)), [])
+
+
+class ExposureWindowBoundaryTest(unittest.TestCase):
+    """Both endpoints must stay clear of 2024-06-20 → 2026-06-20; outside is legal."""
+
+    def test_every_endpoint_touching_the_exposed_window_is_rejected(self):
+        cases: list[tuple[str, dict[str, str]]] = [
+            ("start == exposure start", {"start": "2024-06-20", "end": "2025-01-01"}),
+            ("end == exposure start", {"start": "2023-01-01", "end": "2024-06-20"}),
+            ("start == exposure end", {"start": "2026-06-20", "end": "2026-12-31"}),
+            ("end == exposure end", {"start": "2025-01-01", "end": "2026-06-20"}),
+            ("both endpoints inside", {"start": "2024-06-20", "end": "2026-06-20"}),
+            ("start inside, end after", {"start": "2026-06-19", "end": "2026-07-01"}),
+            ("start before, end inside", {"start": "2024-06-19", "end": "2024-06-21"}),
+        ]
+        for label, window in cases:
+            with self.subTest(label):
+                fields = _mutated("gate3_oos_window", window)
+                errors = three_gates.collect_gate_field_errors(fields)
+                self.assertTrue(any("permanently exposed window" in error for error in errors), errors)
+                with self.assertRaises(registry.RegistryRejected):
+                    registry.validate_authority(
+                        layer="L1",
+                        authority="promotion_candidate",
+                        prior_exposure_note=PRIOR_EXPOSURE_NOTE,
+                        **fields,
+                    )
+
+    def test_windows_fully_outside_the_exposed_window_are_accepted(self):
+        for label, window in (
+            ("ends the day before exposure start", {"start": "2023-01-01", "end": "2024-06-19"}),
+            ("starts the day after exposure end", {"start": "2026-06-21", "end": "2026-12-31"}),
+            ("far before", {"start": "2020-01-01", "end": "2021-01-01"}),
+            ("far after", {"start": "2027-01-01", "end": "2028-01-01"}),
+        ):
+            with self.subTest(label):
+                fields = _mutated("gate3_oos_window", window)
+                self.assertEqual(three_gates.collect_gate_field_errors(fields), [])
+
+
+class NoWriteOnRejectionTest(unittest.TestCase):
+    """A rejected row must leave every on-disk artefact untouched."""
+
+    def _rejected_records(self) -> list[tuple[str, dict[str, Any]]]:
+        return [
+            ("missing gate field", _without(_promotion_record(), "gate1_verdict")),
+            ("null gate field", _promotion_record(gate3_oos_window=None)),
+            ("promotion status failed", _promotion_record(status="failed")),
+            ("promotion status missing", _without(_promotion_record(), "status")),
+            ("unknown status", _promotion_record(status="done")),
+            ("non-string prior_exposure_note", _promotion_record(prior_exposure_note=123)),
+            ("illegal intraday timezone", _promotion_record(drawdown_hard_caps={
+                "per_trade": {"value": 0.02, "basis": "账户净值%"},
+                "intraday": {"value": 0.05, "basis": "outcome"},
+                "portfolio": {"value": 0.15, "basis": "峰谷 MDD"},
+            })),
+            ("window touching exposure", _promotion_record(gate3_oos_window={"start": "2026-06-20", "end": "2026-12-31"})),
+        ]
+
+    def test_rejected_append_creates_nothing_when_registry_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "registry.jsonl"
+            for label, record in self._rejected_records():
+                with self.subTest(label):
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.append_record(path, record)
+                    self.assertFalse(path.exists())
+
+    def test_rejected_append_leaves_existing_registry_bytes_and_mtime_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "registry.jsonl"
+            registry.append_record(path, _promotion_record())
+            before_bytes = path.read_bytes()
+            before_mtime = path.stat().st_mtime_ns
+            before_rows = len(registry.iter_records(path))
+            for label, record in self._rejected_records():
+                with self.subTest(label):
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.append_record(path, record)
+            self.assertEqual(path.read_bytes(), before_bytes)
+            self.assertEqual(path.stat().st_mtime_ns, before_mtime)
+            self.assertEqual(len(registry.iter_records(path)), before_rows)
+
+    def test_rejected_sidecar_creates_nothing_when_report_dir_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "report"
+            for label, record in self._rejected_records():
+                with self.subTest(label):
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.write_sidecar(report_dir, record)
+                    self.assertFalse(report_dir.exists())
+
+    def test_rejected_sidecar_leaves_existing_sidecar_bytes_and_mtime_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "report"
+            sidecar = registry.write_sidecar(report_dir, _promotion_record())
+            before_bytes = sidecar.read_bytes()
+            before_mtime = sidecar.stat().st_mtime_ns
+            for label, record in self._rejected_records():
+                with self.subTest(label):
+                    with self.assertRaises(registry.RegistryRejected):
+                        registry.write_sidecar(report_dir, record)
+            self.assertEqual(sidecar.read_bytes(), before_bytes)
+            self.assertEqual(sidecar.stat().st_mtime_ns, before_mtime)
+            self.assertEqual(
+                sorted(item.name for item in report_dir.iterdir()),
+                ["registry_record.json"],
+            )
+
+
 class RunnerPromotionTest(unittest.TestCase):
     def test_runner_still_refuses_promotion_authority(self):
         from tools import validation_runner as runner
@@ -482,6 +765,8 @@ class RunnerPromotionTest(unittest.TestCase):
             )
             self.assertEqual(result.exit_code, 2)
             self.assertIn("registry_rejected", result.conclusion)
+            # P2-2: the runner-specific reason is reported before any gate-field noise.
+            self.assertIn("runner must not auto-write promotion_candidate", result.conclusion)
             self.assertFalse(registry_path.exists())
 
 

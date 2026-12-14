@@ -47,7 +47,17 @@ PERMANENT_EXPOSURE_END = datetime(2026, 6, 20, 23, 59, 59, 999999, tzinfo=timezo
 DRAWDOWN_CAP_KEYS = ("per_trade", "intraday", "portfolio")
 CAP_KEYS = ("value", "basis")
 # 日内切日时区必须显式声明（规格 §4.2 P2-2：UTC 或 UTC+8）。
-TIMEZONE_RE = re.compile(r"UTC", re.IGNORECASE)
+# 词边界 + 合法偏移：拒绝 "outcome" / "dutch"（英文词内假匹配）与 "UTC+99" / "UTC+15"
+# （非法偏移），同时兼容中文紧贴写法（如 "账户净值%，UTC+8切日"）。
+#  - 有偏移时：偏移必须是 ±0..14（可带 :MM，MM 00–59），且其后不得紧跟字母/数字/冒号/符号；
+#  - 无偏移时：UTC 之后不得紧跟字母/数字/冒号/正负号（否则视为写坏或写了非法偏移）。
+TIMEZONE_RE = re.compile(
+    r"(?<![A-Za-z])UTC(?:"
+    r"[+-](?:0?[0-9]|1[0-4])(?::[0-5][0-9])?(?![A-Za-z0-9:+-])"
+    r"|(?![A-Za-z0-9:+-])"
+    r")",
+    re.IGNORECASE,
+)
 
 
 class GateFieldError(ValueError):
