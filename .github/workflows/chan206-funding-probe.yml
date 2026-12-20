@@ -23,6 +23,7 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
         with:
+          ref: chan206-funding-actions-20261220
           persist-credentials: false
       - name: Run funding-only retrieval (anonymous public GET; fail-stop, no retries)
         run: |
