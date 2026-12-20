@@ -1,0 +1,38 @@
+name: chan206-funding-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "probe (single request) or full (8 symbols, only after supervisor confirmation)"
+        required: true
+        default: probe
+        type: choice
+        options:
+          - probe
+          - full
+
+permissions:
+  contents: read
+
+jobs:
+  funding-retrieval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run funding-only retrieval (anonymous public GET; fail-stop, no retries)
+        run: |
+          set -u
+          python3 -B tools/chan206_funding_actions.py --mode "${{ inputs.mode }}" --out-dir funding-retrieval
+      - name: Upload retrieval artifact (1 day retention; no secrets; no klines)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: funding-retrieval-${{ github.run_id }}-${{ inputs.mode }}
+          path: funding-retrieval
+          retention-days: 1
+          if-no-files-found: error
