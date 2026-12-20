@@ -6,7 +6,7 @@ No retries, no source switching, no secrets, no klines. Writes one new staging
 directory per run; never touches frozen library files or scripts.
 """
 from __future__ import annotations
-import argparse, hashlib, json, math, os, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, math, os, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +22,24 @@ MAX_REQUESTS = 24
 ENDPOINT = "https://fapi.binance.com/fapi/v1/fundingRate"
 REQUEST_TIMEOUT_S = 30
 
+class RedirectBlockedError(Exception):
+    def __init__(self, code: int, location: str | None):
+        self.code = int(code)
+        self.location = location
+        super().__init__(f"HTTP {code} redirect blocked (location={location!r}); redirects are never followed")
+
+class FinalUrlMismatchError(Exception):
+    pass
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all 3xx redirects instead of following them."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RedirectBlockedError(code, headers.get("Location") if headers else None)
+
+EXPECTED_SCHEME = "https"
+EXPECTED_HOST = "fapi.binance.com"
+EXPECTED_PATH = "/fapi/v1/fundingRate"
+
 def utc_iso(ms: int | None = None) -> str:
     if ms is None:
         return datetime.now(timezone.utc).isoformat()
@@ -36,6 +54,20 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+def script_identity() -> dict:
+    script_path = Path(__file__).resolve()
+    commit = None
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", str(script_path.parents[1]), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True, timeout=10).strip() or None
+    except Exception:
+        commit = None
+    return {"script_path": "tools/chan206_funding_actions.py",
+            "script_sha256": sha256_file(script_path),
+            "script_git_commit": commit,
+            "note": "actual checked-out script commit/hash; GITHUB_SHA is the workflow run ref and may point elsewhere"}
 
 def runner_identity() -> dict:
     keys = ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB", "GITHUB_SHA", "GITHUB_REF",
@@ -68,14 +100,34 @@ def request_one(symbol: str) -> dict:
     started = utc_iso(); started_ms = int(time.time() * 1000)
     rec = {"symbol": symbol, "url": url, "requested_at_utc": started,
            "requested_at_ms": started_ms, "http_status": None, "error": None,
+           "final_url": None, "final_url_checked": False, "redirects_allowed": False,
+           "proxy_disabled": True,
            "response_sha256": None, "response_bytes": 0, "raw_body": b""}
     try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+        with opener.open(req, timeout=REQUEST_TIMEOUT_S) as resp:
             body = resp.read()
             rec["http_status"] = int(resp.status)
+            final_url = resp.geturl()
+            rec["final_url"] = final_url
+            parsed_final = urllib.parse.urlsplit(final_url)
+            if (parsed_final.scheme != EXPECTED_SCHEME
+                    or parsed_final.hostname != EXPECTED_HOST
+                    or parsed_final.port is not None
+                    or parsed_final.path != EXPECTED_PATH
+                    or final_url != url):
+                raise FinalUrlMismatchError(
+                    f"final URL mismatch: {final_url!r}; expected exact {EXPECTED_SCHEME}://{EXPECTED_HOST}{EXPECTED_PATH} with requested query")
+            rec["final_url_checked"] = True
             rec["response_headers"] = {k: v for k, v in resp.headers.items()
                                        if k.lower() in ("content-type", "date", "server")}
             rec["raw_body"] = body
+    except RedirectBlockedError as exc:
+        rec["http_status"] = exc.code
+        rec["error"] = f"redirect_blocked: {exc}"
+    except FinalUrlMismatchError as exc:
+        rec["error"] = f"final_url_mismatch: {exc}"
+        rec["raw_body"] = b""
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read()
@@ -126,9 +178,11 @@ def parse_and_validate(symbol: str, raw_body: bytes, http_status: int | None, re
     for idx, item in enumerate(payload):
         if not isinstance(item, dict):
             res["errors"].append(f"record {idx} is not object"); continue
-        for k in ("fundingTime", "fundingRate", "markPrice"):
+        for k in ("fundingTime", "fundingRate", "markPrice", "symbol"):
             if k not in item:
                 res["errors"].append(f"record {idx} missing field {k}")
+        if isinstance(item, dict) and item.get("symbol") != symbol:
+            res["errors"].append(f"record {idx} symbol mismatch: {item.get('symbol')!r} != {symbol!r}")
         if res["errors"]:
             continue
         try:
@@ -227,6 +281,7 @@ def main(argv=None) -> int:
     raw_dir = out / "raw"; norm_dir = out / "normalized"
     raw_dir.mkdir(parents=True, exist_ok=True); norm_dir.mkdir(parents=True, exist_ok=True)
     identity = runner_identity()
+    script_id = script_identity()
     symbols = ["BTCUSDT"] if args.mode == "probe" else list(SYMBOLS)
     request_log = []
     per_symbol = {}
@@ -278,6 +333,14 @@ def main(argv=None) -> int:
         "requests_made": len(request_log), "request_cap": MAX_REQUESTS,
         "requests": request_log,
         "runner": identity,
+        "script_identity": script_id,
+        "security_controls": {
+            "redirects_allowed": False,
+            "proxy_disabled": True,
+            "final_url_exact_assertion": "https://fapi.binance.com/fapi/v1/fundingRate with requested query only",
+            "symbol_field_asserted_per_record": True,
+            "no_retries": True,
+        },
         "per_symbol": manifest_per,
         "failure": failure,
         "all_checks_passed": all_passed,
@@ -306,6 +369,7 @@ def main(argv=None) -> int:
         "jitter_max_abs_ms": {sym: per_symbol[sym].get("jitter_max_abs_ms") for sym in per_symbol},
         "failure": failure,
         "runner": identity,
+        "script_identity": script_id,
         "manifest_sha256": manifest_sha,
         "normalized_funding_sha256": sha256_file(norm_dir / "funding.json"),
         "request_log_sha256": sha256_file(raw_dir / "request-log.json"),
