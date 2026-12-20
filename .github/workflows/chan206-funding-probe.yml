@@ -23,7 +23,7 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
         with:
-          ref: 7233812533dbac8d305d0a1572362830a96f0625
+          ref: 9e6761524814ec36e9c4fc7a07cfbe4e4cc11cb3
           persist-credentials: false
       - name: Run funding-only retrieval (anonymous public GET; fail-stop, no retries)
         run: |
